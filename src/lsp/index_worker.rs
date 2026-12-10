@@ -250,7 +250,9 @@ impl IndexWorker {
             let index = self.workspace_index.read().await;
             index.get_file(path).cloned()
         };
-        // A file new to the index can be a link target that appears on disk.
+        // A file new to the index can be a link target that appears on disk,
+        // and the reverse dependencies do not name every link that can
+        // resolve to it (see `files_with_link_targets`).
         let appeared = previous.is_none();
         let changed = previous
             .as_ref()
@@ -281,8 +283,6 @@ impl IndexWorker {
         let new_dependents = {
             let index = self.workspace_index.read().await;
             let mut dependents = index.get_dependents(path);
-            // The reverse dependencies do not name every link that can
-            // resolve to the new file (see `files_with_link_targets`).
             if appeared {
                 dependents.extend(index.files_with_link_targets());
             }
