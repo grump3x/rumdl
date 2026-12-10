@@ -390,6 +390,23 @@ impl Config {
             .as_deref()
     }
 
+    /// `path` relative to the project root, in the form that `per-file-*`
+    /// patterns match, or `None` when there is no project root or the path is
+    /// outside it.
+    ///
+    /// The path is resolved as [`crate::discovery::resolve_for_matching`]
+    /// resolves it: a relative path from the working directory, symlinks and
+    /// `..` segments followed, and a missing path through its deepest existing
+    /// ancestor. Unlike the `per-file-*` matching, a path outside the project
+    /// root does not fall back to the working directory.
+    pub fn project_relative_path(&self, path: &Path) -> Option<PathBuf> {
+        let root = self.canonical_project_root()?;
+        crate::discovery::resolve_for_matching(path)
+            .strip_prefix(root)
+            .ok()
+            .map(Path::to_path_buf)
+    }
+
     /// Get the set of rules that should be ignored for a specific file based on per-file-ignores configuration
     /// Returns a HashSet of rule names (uppercase, e.g., "MD033") that match the given file path
     pub fn get_ignored_rules_for_file(&self, file_path: &Path) -> HashSet<String> {

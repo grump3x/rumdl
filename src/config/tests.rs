@@ -1856,6 +1856,70 @@ fn test_normalize_match_path_silent_fallback_when_project_root_and_cwd_both_unre
     );
 }
 
+fn config_with_root(root: &std::path::Path) -> Config {
+    Config {
+        project_root: Some(root.to_path_buf()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn test_project_relative_path_is_relative_to_the_project_root() {
+    let temp = tempdir().unwrap();
+    let file = make_file(&temp, "docs/guide.md");
+    let config = config_with_root(temp.path());
+
+    assert_eq!(
+        config.project_relative_path(&file),
+        Some(std::path::PathBuf::from("docs/guide.md"))
+    );
+    assert_eq!(
+        config.project_relative_path(&temp.path().join("docs/new/ghost.md")),
+        Some(std::path::PathBuf::from("docs/new/ghost.md"))
+    );
+    assert_eq!(
+        config.project_relative_path(&temp.path().join("docs/../docs/guide.md")),
+        Some(std::path::PathBuf::from("docs/guide.md"))
+    );
+}
+
+#[test]
+fn test_project_relative_path_has_no_working_directory_fallback() {
+    let temp = tempdir().unwrap();
+    let elsewhere = tempdir().unwrap();
+    let file = make_file(&elsewhere, "docs/guide.md");
+
+    assert_eq!(config_with_root(temp.path()).project_relative_path(&file), None);
+    assert_eq!(Config::default().project_relative_path(&file), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_project_relative_path_follows_a_symlink_out_of_the_root() {
+    let temp = tempdir().unwrap();
+    let elsewhere = tempdir().unwrap();
+    make_file(&elsewhere, "target.md");
+    std::os::unix::fs::symlink(elsewhere.path().join("target.md"), temp.path().join("link.md")).unwrap();
+    let config = config_with_root(temp.path());
+
+    assert_eq!(config.project_relative_path(&temp.path().join("link.md")), None);
+}
+
+#[test]
+#[serial_test::serial]
+fn test_project_relative_path_reads_a_relative_path_from_the_working_directory() {
+    let temp = tempdir().unwrap();
+    make_file(&temp, "docs/guide.md");
+    let config = config_with_root(temp.path());
+
+    let prev_cwd = std::env::current_dir().unwrap();
+    std::env::set_current_dir(temp.path().join("docs")).unwrap();
+    let result = std::panic::catch_unwind(|| config.project_relative_path(std::path::Path::new("guide.md")));
+    std::env::set_current_dir(&prev_cwd).unwrap();
+
+    assert_eq!(result.unwrap(), Some(std::path::PathBuf::from("docs/guide.md")));
+}
+
 #[test]
 fn test_per_file_flavor_matches_absolute_path_with_project_root_only_no_cwd() {
     // End-to-end: the public API must wire normalize_match_path correctly so
