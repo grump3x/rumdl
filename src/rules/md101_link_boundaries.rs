@@ -46,12 +46,21 @@ impl RuleConfig for MD101Config {
     const RULE_NAME: &'static str = "MD101";
 }
 
+/// A deny pattern as written, with its matcher.
+#[derive(Debug, Clone)]
+struct DenyPattern {
+    pattern: String,
+    matcher: GlobMatcher,
+    /// Whether the pattern is `**`, the only pattern that matches the
+    /// project root itself.
+    matches_root: bool,
+}
+
 /// A boundary with its globs compiled.
 #[derive(Debug, Clone)]
 struct Boundary {
     source: Vec<GlobMatcher>,
-    /// Each deny pattern as written, with its matcher.
-    deny: Vec<(String, GlobMatcher)>,
+    deny: Vec<DenyPattern>,
     reason: Option<String>,
 }
 
@@ -85,7 +94,14 @@ impl Boundary {
         }
         Ok(Self {
             source: source.into_iter().map(|(_, matcher)| matcher).collect(),
-            deny,
+            deny: deny
+                .into_iter()
+                .map(|(pattern, matcher)| DenyPattern {
+                    matches_root: crate::discovery::prepare_pattern(&pattern) == "**",
+                    pattern,
+                    matcher,
+                })
+                .collect(),
             reason: config.reason.clone(),
         })
     }
@@ -95,15 +111,23 @@ impl Boundary {
     }
 
     /// The deny pattern that `target` matches. A directory matches as `dir`
-    /// and as `dir/`, so that `dir/**` matches it.
+    /// and as `dir/`, so that `dir/**` matches it. The project root (the
+    /// empty path) has zero segments, so only `**` matches it.
     fn denied_by(&self, target: &str, is_dir: bool) -> Option<&str> {
+        if target.is_empty() {
+            return self
+                .deny
+                .iter()
+                .find(|deny| deny.matches_root)
+                .map(|deny| deny.pattern.as_str());
+        }
         let dir_spelling = is_dir.then(|| format!("{target}/"));
         self.deny
             .iter()
-            .find(|(_, matcher)| {
-                matcher.is_match(target) || dir_spelling.as_ref().is_some_and(|dir| matcher.is_match(dir))
+            .find(|deny| {
+                deny.matcher.is_match(target) || dir_spelling.as_ref().is_some_and(|dir| deny.matcher.is_match(dir))
             })
-            .map(|(pattern, _)| pattern.as_str())
+            .map(|deny| deny.pattern.as_str())
     }
 }
 
@@ -622,12 +646,31 @@ mod tests {
     #[test]
     fn a_link_to_the_project_root_names_the_root_as_dot() {
         let project = Project::new(&[]);
-        let config = project.config("[[MD101.boundaries]]\nsource = [\"docs/**\"]\ndeny = [\"**\"]\n");
+        for pattern in ["**", "./**"] {
+            let config = project.config(&format!(
+                "[[MD101.boundaries]]\nsource = [\"docs/**\"]\ndeny = [\"{pattern}\"]\n"
+            ));
 
-        assert_eq!(
-            project.messages(&config, "docs/a.md", "[root](../)"),
-            ["Link to '.' crosses boundary '**'"]
-        );
+            assert_eq!(
+                project.messages(&config, "docs/a.md", "[root](../)"),
+                [format!("Link to '.' crosses boundary '{pattern}'")]
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_to_the_project_root_matches_only_the_globstar() {
+        let project = Project::new(&[]);
+        for pattern in ["*", "./*", "{,docs}", "*/**"] {
+            let config = project.config(&format!(
+                "[[MD101.boundaries]]\nsource = [\"docs/**\"]\ndeny = [\"{pattern}\"]\n"
+            ));
+
+            assert!(
+                project.check(&config, "docs/a.md", "[root](../)").is_empty(),
+                "deny = {pattern}"
+            );
+        }
     }
 
     #[test]
