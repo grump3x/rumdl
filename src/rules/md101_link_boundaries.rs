@@ -361,8 +361,8 @@ impl Rule for MD101LinkBoundaries {
 
     /// The result depends on the source path and on the target that each link
     /// candidate selects. The fingerprint hashes the source path relative to
-    /// the project root and, when a boundary applies to the source, each
-    /// target as the globs match it.
+    /// the project root. When a boundary applies to the source, it also
+    /// hashes each target as the globs match it.
     #[cfg(feature = "blake3")]
     fn cache_dependency_fingerprint(
         &self,
