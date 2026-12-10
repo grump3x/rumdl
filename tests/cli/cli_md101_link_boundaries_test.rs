@@ -273,6 +273,73 @@ fn checks_comment_and_frontmatter_links_when_mdzerofiveseven_is_disabled() {
     assert!(!run.stdout.contains("[MD057]"), "{}", run.stdout);
 }
 
+/// With MD057 disabled and its toggles at their defaults (off), links in HTML
+/// comments and front matter stay out of the check.
+#[test]
+fn skips_comment_and_frontmatter_links_by_default_when_mdzerofiveseven_is_disabled() {
+    let config = format!("[global]\nextend-enable = [\"MD101\"]\ndisable = [\"MD057\"]\n{BOUNDARY}");
+    let (_temp, ws) = workspace(
+        &config,
+        &[
+            ("specs/s.md", "# Spec\n"),
+            ("docs/user/comment.md", "# Comment\n\n<!-- [s](../../specs/s.md) -->\n"),
+            ("docs/user/front.md", "---\nrelated: ../../specs/s.md\n---\n\n# Front\n"),
+            ("docs/user/link.md", "# Link\n\n[s](../../specs/s.md)\n"),
+        ],
+    );
+
+    let run = check(&ws, &["docs"]);
+
+    assert_eq!(
+        run.md101(""),
+        [
+            "docs/user/link.md:3:5: [MD101] Link to 'specs/s.md' crosses boundary 'specs/**': user docs must not reference specs"
+        ],
+        "{}",
+        run.stderr
+    );
+}
+
+/// A root-relative link that an MD057 root resolves to a file outside the
+/// project root is skipped. This applies to an absolute root and to a
+/// relative root that leaves the workspace.
+#[test]
+fn skips_a_target_that_an_mdzerofiveseven_root_puts_outside_the_project_root() {
+    let boundary = "[[MD101.boundaries]]\nsource = [\"docs/**\"]\ndeny = [\"**\"]\n";
+    let config =
+        |roots: &str| format!("{ENABLE}{boundary}\n[MD057]\nabsolute-links = \"relative-to-roots\"\nroots = {roots}\n");
+    let (_temp, ws) = workspace(
+        &config(r#"[".", "../other"]"#),
+        &[
+            ("specs/s.md", "# Spec\n"),
+            ("docs/a.md", "# A\n\n[in](/specs/s.md) [out](/specs/o.md)\n"),
+        ],
+    );
+    let other = ws.parent().unwrap().join("other");
+    write(&other, &[("specs/o.md", "# Outside\n")]);
+    let expected = ["docs/a.md:3:6: [MD101] Link to 'specs/s.md' crosses boundary '**'"];
+
+    let relative = check(&ws, &["docs"]);
+    write(
+        &ws,
+        &[(
+            ".rumdl.toml",
+            &config(&format!(
+                "[{:?}, {:?}]",
+                ws.display().to_string(),
+                other.display().to_string()
+            )),
+        )],
+    );
+    let absolute = check(&ws, &["docs"]);
+
+    // MD057 finds both targets, so the outside target is not a missing one.
+    for run in [&relative, &absolute] {
+        assert_eq!(run.md101(""), expected, "{}", run.stderr);
+        assert!(!run.stdout.contains("[MD057]"), "{}", run.stdout);
+    }
+}
+
 #[test]
 fn reports_a_config_error_in_every_checked_file_and_applies_the_other_boundaries() {
     let config = format!("{ENABLE}{BOUNDARY}\n[[MD101.boundaries]]\nsource = [\"docs/**\"]\ndeny = [\"/abs/**\"]\n");
@@ -666,7 +733,7 @@ fn boundaries_from_a_user_config_alone_give_one_no_project_root_message() {
     assert_eq!(
         run.md101(""),
         [
-            "docs/user/a.md:1:1: [MD101] Link boundaries were not evaluated: no project config file gives them a project root. Put the boundaries in a .rumdl.toml or pyproject.toml in the project, and let rumdl read that file: do not use --no-config, and under editorOnly set configPath to it"
+            "docs/user/a.md:1:1: [MD101] Link boundaries were not evaluated: no project config file gives them a project root. Put the boundaries in a .rumdl.toml or pyproject.toml in the project. Do not use --no-config. Under editorOnly, set configPath to that file"
         ],
         "{}",
         run.stderr
