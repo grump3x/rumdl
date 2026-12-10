@@ -14,8 +14,8 @@ use crate::lsp::types::{ConfigurationPreference, LspRuleSettings};
 const BOUNDARY: &str = "[[MD101.boundaries]]\nsource = [\"docs/user/**\"]\ndeny = [\"specs/**\"]\nreason = \"user docs must not reference specs\"\n";
 
 const NO_PROJECT_ROOT: &str = "Link boundaries were not evaluated: no project config file gives them a project root. \
-     Put the boundaries in a .rumdl.toml or pyproject.toml in the project, \
-     and let rumdl read that file: do not use --no-config, and under editorOnly set configPath to it";
+     Put the boundaries in a .rumdl.toml or pyproject.toml in the project. \
+     Do not use --no-config. Under editorOnly, set configPath to that file";
 
 /// The directory `ws/` with `.git`, `specs/s.md` and the config `config` at
 /// `ws/.rumdl.toml`, beside an empty user-config directory and home, so the
