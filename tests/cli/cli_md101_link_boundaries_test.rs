@@ -20,6 +20,16 @@ struct Run {
     stderr: String,
 }
 
+impl From<std::process::Output> for Run {
+    fn from(output: std::process::Output) -> Self {
+        Self {
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+}
+
 impl Run {
     /// The MD101 lines of stdout, with the path prefix `prefix` removed.
     fn md101(&self, prefix: &str) -> Vec<String> {
@@ -41,17 +51,13 @@ fn check(cwd: &Path, args: &[&str]) -> Run {
 
 /// Runs `rumdl <args>` in `cwd`, with the cache in `cwd`.
 fn rumdl(cwd: &Path, args: &[&str]) -> Run {
-    let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+    Command::new(env!("CARGO_BIN_EXE_rumdl"))
         .current_dir(cwd)
         .env("RUMDL_CACHE_DIR", cwd.join(".rumdl_cache"))
         .args(args)
         .output()
-        .expect("failed to execute rumdl");
-    Run {
-        code: output.status.code(),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    }
+        .expect("failed to execute rumdl")
+        .into()
 }
 
 /// Runs `rumdl check --no-cache <args>` in `cwd` with `input` on stdin.
@@ -65,12 +71,7 @@ fn check_stdin(cwd: &Path, args: &[&str], input: &[u8]) -> Run {
         .spawn()
         .expect("failed to execute rumdl");
     child.stdin.take().unwrap().write_all(input).unwrap();
-    let output = child.wait_with_output().unwrap();
-    Run {
-        code: output.status.code(),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    }
+    child.wait_with_output().unwrap().into()
 }
 
 /// A `--stdin-batch` input: each path and content NUL-terminated.
@@ -651,18 +652,14 @@ fn boundaries_from_a_user_config_alone_give_one_no_project_root_message() {
         ],
     );
 
-    let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+    let run: Run = Command::new(env!("CARGO_BIN_EXE_rumdl"))
         .current_dir(&dir)
         .env("HOME", dir.join(".home"))
         .env("XDG_CONFIG_HOME", dir.join(".home/.config"))
         .args(["check", "--no-cache", "docs/user/a.md"])
         .output()
-        .unwrap();
-    let run = Run {
-        code: output.status.code(),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    };
+        .expect("failed to execute rumdl")
+        .into();
 
     assert_eq!(
         run.md101(""),
