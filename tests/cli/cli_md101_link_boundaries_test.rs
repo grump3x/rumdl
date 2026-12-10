@@ -446,6 +446,41 @@ fn the_same_bytes_inside_and_outside_source_give_different_results_cold_and_warm
     }
 }
 
+/// Both files are in the `source` of a boundary, and their link selects the
+/// same target. Only the source path tells their fingerprints apart, so a
+/// warm run that gave one file the result of the other shows the wrong reason.
+#[test]
+fn the_same_bytes_in_the_source_of_two_boundaries_give_different_results_cold_and_warm() {
+    let content = "# A\n\n[s](../../specs/s.md)\n";
+    let config = format!(
+        "{MD101_ONLY}{}{}",
+        "[[MD101.boundaries]]\nsource = [\"docs/user/**\"]\ndeny = [\"specs/**\"]\nreason = \"user docs\"\n",
+        "[[MD101.boundaries]]\nsource = [\"docs/dev/**\"]\ndeny = [\"specs/**\"]\nreason = \"dev docs\"\n",
+    );
+    let (_temp, ws) = workspace(
+        &config,
+        &[
+            ("specs/s.md", "# Spec\n"),
+            ("docs/user/a.md", content),
+            ("docs/dev/a.md", content),
+        ],
+    );
+    let expected = [
+        "docs/dev/a.md:3:5: [MD101] Link to 'specs/s.md' crosses boundary 'specs/**': dev docs",
+        "docs/user/a.md:3:5: [MD101] Link to 'specs/s.md' crosses boundary 'specs/**': user docs",
+    ];
+
+    for run in 1..=3 {
+        let result = cached_check(&ws);
+        assert_eq!(result.md101(""), expected, "run {run}");
+        assert!(
+            !result.stdout.contains("cross-file dependency state is unavailable"),
+            "run {run} must validate the cache by the fingerprint:\n{}",
+            result.stdout
+        );
+    }
+}
+
 #[test]
 fn an_unchanged_workspace_stays_a_cache_hit() {
     let (_temp, ws) = workspace(
@@ -557,6 +592,55 @@ fn a_target_that_changes_the_selected_file_invalidates_the_cache_entry() {
 
     fs::remove_file(ws.join("specs/s")).unwrap();
     assert_eq!(cached_check(&ws).md101(""), crossing);
+}
+
+/// The project config has no boundaries. The document sets them in an inline
+/// `rumdl-configure-file` comment, so its cache state must come from them.
+#[test]
+fn a_target_that_appears_invalidates_the_cache_entry_with_inline_boundaries() {
+    let content = concat!(
+        r#"<!-- rumdl-configure-file { "MD101": { "boundaries": [ { "source": ["docs/**"], "deny": ["specs/**"] } ] } } -->"#,
+        "\n\n# A\n\n[s](../specs/s.md)\n"
+    );
+    let (_temp, ws) = workspace(MD101_ONLY, &[("docs/a.md", content)]);
+    let crossing = ["docs/a.md:5:5: [MD101] Link to 'specs/s.md' crosses boundary 'specs/**'"];
+
+    assert!(cached_check(&ws).md101("").is_empty(), "control: the target is missing");
+
+    write(&ws, &[("specs/s.md", "# Spec\n")]);
+    let appeared = cached_check(&ws);
+    assert_eq!(appeared.md101(""), crossing, "{}", appeared.stdout);
+    assert_eq!(
+        cache_results(&appeared, &ws),
+        ["miss docs/a.md: cross-file dependency state changed"]
+    );
+
+    let unchanged = cached_check(&ws);
+    assert_eq!(unchanged.md101(""), crossing);
+    assert_eq!(cache_results(&unchanged, &ws), ["hit docs/a.md"]);
+}
+
+/// The project config has boundaries, but none of them applies to the
+/// source. The inline boundary applies to it, so the cache state must come
+/// from the inline boundary.
+#[test]
+fn inline_boundaries_replace_the_configured_ones_in_the_cache_state() {
+    let content = concat!(
+        r#"<!-- rumdl-configure-file { "MD101": { "boundaries": [ { "source": ["docs/**"], "deny": ["specs/**"] } ] } } -->"#,
+        "\n\n# A\n\n[s](../specs/s.md)\n"
+    );
+    let (_temp, ws) = workspace(&format!("{MD101_ONLY}{BOUNDARY}"), &[("docs/a.md", content)]);
+
+    assert!(cached_check(&ws).md101("").is_empty(), "control: the target is missing");
+
+    write(&ws, &[("specs/s.md", "# Spec\n")]);
+    let appeared = cached_check(&ws);
+    assert_eq!(
+        appeared.md101(""),
+        ["docs/a.md:5:5: [MD101] Link to 'specs/s.md' crosses boundary 'specs/**'"],
+        "{}",
+        appeared.stdout
+    );
 }
 
 #[test]
