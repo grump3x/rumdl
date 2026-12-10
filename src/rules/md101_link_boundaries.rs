@@ -174,7 +174,7 @@ impl NoRoot {
             // config alone, `editorOnly` without `configPath`, and
             // `rumdl server --no-config`.
             Self::NoProjectRoot => "no project config file gives them a project root. \
-                Put the boundaries in a .rumdl.toml or pyproject.toml in the project. \
+                Put the boundaries in a .rumdl.toml, pyproject.toml or markdownlint config in the project. \
                 Do not use --no-config. Under editorOnly, set configPath to that file"
                 .to_string(),
             Self::OutsideRoot(root) => format!(
@@ -969,7 +969,7 @@ mod tests {
             ),
             [
                 "Link boundaries were not evaluated: no project config file gives them a project root. \
-                 Put the boundaries in a .rumdl.toml or pyproject.toml in the project. \
+                 Put the boundaries in a .rumdl.toml, pyproject.toml or markdownlint config in the project. \
                  Do not use --no-config. Under editorOnly, set configPath to that file"
             ]
         );
