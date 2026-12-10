@@ -638,7 +638,9 @@ fn a_rust_doc_comment_gives_no_warning() {
 }
 
 /// No `.git` and no project config: the boundaries come from the user config
-/// alone and have no project root.
+/// alone and have no project root. The user config is found through
+/// `XDG_CONFIG_HOME`, which Windows does not read.
+#[cfg(unix)]
 #[test]
 fn boundaries_from_a_user_config_alone_give_one_no_project_root_message() {
     let temp = tempfile::tempdir().unwrap();
