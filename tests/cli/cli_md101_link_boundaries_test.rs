@@ -860,7 +860,7 @@ fn a_source_outside_the_project_root_gives_one_outside_root_message() {
     assert_eq!(
         run.md101(""),
         [format!(
-            "outside/a.md:1:1: [MD101] Link boundaries were not evaluated: the file is outside the project root '{}'. Lint it with a .rumdl.toml or pyproject.toml in its own project",
+            "outside/a.md:1:1: [MD101] Link boundaries were not evaluated: the file is outside the project root '{}'. Lint it with a .rumdl.toml, pyproject.toml or markdownlint config in its own project",
             ws.display()
         )],
         "{}",

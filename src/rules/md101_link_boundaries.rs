@@ -179,7 +179,7 @@ impl NoRoot {
                 .to_string(),
             Self::OutsideRoot(root) => format!(
                 "the file is outside the project root '{}'. \
-                 Lint it with a .rumdl.toml or pyproject.toml in its own project",
+                 Lint it with a .rumdl.toml, pyproject.toml or markdownlint config in its own project",
                 root.display()
             ),
         };
@@ -994,7 +994,7 @@ mod tests {
             not_evaluated(&config, Some(source), &content),
             [format!(
                 "Link boundaries were not evaluated: the file is outside the project root '{}'. \
-                 Lint it with a .rumdl.toml or pyproject.toml in its own project",
+                 Lint it with a .rumdl.toml, pyproject.toml or markdownlint config in its own project",
                 project.root.display()
             )]
         );
