@@ -250,6 +250,10 @@ impl IndexWorker {
             let index = self.workspace_index.read().await;
             index.get_file(path).cloned()
         };
+        // A file new to the index can be a link target that appears on disk,
+        // and the reverse dependencies do not name every link that can
+        // resolve to it (see `files_with_link_targets`).
+        let appeared = previous.is_none();
         let changed = previous
             .as_ref()
             .is_none_or(|previous| previous.extracted_data_differs(&file_index));
@@ -278,7 +282,11 @@ impl IndexWorker {
         // Get new dependents after updating
         let new_dependents = {
             let index = self.workspace_index.read().await;
-            index.get_dependents(path)
+            let mut dependents = index.get_dependents(path);
+            if appeared {
+                dependents.extend(index.files_with_link_targets());
+            }
+            dependents
         };
 
         // Request re-lint of affected files (union of old and new dependents)
@@ -339,13 +347,18 @@ impl IndexWorker {
             index.get_dependents(path)
         };
 
-        // Remove from index
-        {
+        // Remove from index. The file can be gone from disk, or it can be a
+        // file that the index does not cover. Either way, a link that the
+        // reverse dependencies do not name can resolve to it (see
+        // `files_with_link_targets`).
+        let link_holders = {
             let mut index = self.workspace_index.write().await;
             index.remove_file(path);
-        }
+            index.files_with_link_targets()
+        };
 
         // Request re-lint of dependent files (they now have broken links)
+        let dependents: std::collections::HashSet<PathBuf> = dependents.into_iter().chain(link_holders).collect();
         for dep_path in dependents {
             self.request_relint(RelintRequest::File(dep_path)).await;
         }

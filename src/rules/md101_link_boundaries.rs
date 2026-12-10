@@ -2,7 +2,7 @@
 //!
 //! A boundary names `source` files and `deny` targets. A local link from a
 //! source file to a denied target is reported. The links and their targets are
-//! the ones MD057 finds: the rule reads MD057's link candidates, its toggles
+//! the ones MD057 finds. The rule reads MD057's link candidates, its toggles
 //! and its resolver, also when MD057 is disabled.
 
 use crate::config::Config;
@@ -150,9 +150,8 @@ impl NoRoot {
             // config alone, `editorOnly` without `configPath`, and
             // `rumdl server --no-config`.
             Self::NoProjectRoot => "no project config file gives them a project root. \
-                Put the boundaries in a .rumdl.toml or pyproject.toml in the project, \
-                and let rumdl read that file: do not use --no-config, \
-                and under editorOnly set configPath to it"
+                Put the boundaries in a .rumdl.toml or pyproject.toml in the project. \
+                Do not use --no-config. Under editorOnly, set configPath to that file"
                 .to_string(),
             Self::OutsideRoot(root) => format!(
                 "the file is outside the project root '{}'. \
@@ -220,9 +219,9 @@ impl MD101LinkBoundaries {
             .collect()
     }
 
-    /// A resolved target as the globs match it: its path relative to the
-    /// project root, spelled with `/`, and whether it is a directory on disk.
-    /// `None` when the target is outside the project root.
+    /// A resolved target as the globs match it. That is its path relative to
+    /// the project root, spelled with `/`, and whether it is a directory on
+    /// disk. `None` when the target is outside the project root.
     fn matched_target(&self, target: &Path, origin: TargetOrigin) -> Option<(String, bool)> {
         let path = self.config.project_relative_path(target)?;
         Some((slash_path(&path), origin == TargetOrigin::Disk && target.is_dir()))
@@ -313,7 +312,9 @@ impl Rule for MD101LinkBoundaries {
             else {
                 continue;
             };
-            let mut message = format!("Link to '{target_path}' crosses boundary '{pattern}'");
+            // The project root itself has the empty relative path.
+            let shown = if target_path.is_empty() { "." } else { &target_path };
+            let mut message = format!("Link to '{shown}' crosses boundary '{pattern}'");
             if let Some(reason) = &boundary.reason {
                 message.push_str(": ");
                 message.push_str(reason);
@@ -600,6 +601,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_link_to_the_project_root_names_the_root_as_dot() {
+        let project = Project::new(&[]);
+        let config = project.config("[[MD101.boundaries]]\nsource = [\"docs/**\"]\ndeny = [\"**\"]\n");
+
+        assert_eq!(
+            project.messages(&config, "docs/a.md", "[root](../)"),
+            ["Link to '.' crosses boundary '**'"]
+        );
     }
 
     #[test]
@@ -898,8 +910,8 @@ mod tests {
             ),
             [
                 "Link boundaries were not evaluated: no project config file gives them a project root. \
-                 Put the boundaries in a .rumdl.toml or pyproject.toml in the project, \
-                 and let rumdl read that file: do not use --no-config, and under editorOnly set configPath to it"
+                 Put the boundaries in a .rumdl.toml or pyproject.toml in the project. \
+                 Do not use --no-config. Under editorOnly, set configPath to that file"
             ]
         );
     }
