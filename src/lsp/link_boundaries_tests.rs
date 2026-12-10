@@ -1,6 +1,6 @@
 //! MD101 (`link-boundaries`) in the language server. The rule takes the
-//! project root of the config that the server resolves for the document, so
-//! each test sets up one way that the server finds its config.
+//! project root of the config that the server resolves for the document.
+//! Each test sets up one way that the server finds its config.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,8 +18,8 @@ const NO_PROJECT_ROOT: &str = "Link boundaries were not evaluated: no project co
      and let rumdl read that file: do not use --no-config, and under editorOnly set configPath to it";
 
 /// The directory `ws/` with `.git`, `specs/s.md` and the config `config` at
-/// `ws/.rumdl.toml`, beside an empty user-config directory and home, so the
-/// machine's own configs cannot answer.
+/// `ws/.rumdl.toml`. Beside it are an empty user-config directory and home, so
+/// the machine's own configs cannot answer.
 struct Workspace {
     _temp: tempfile::TempDir,
     parent: PathBuf,
@@ -166,8 +166,8 @@ async fn an_untitled_buffer_gives_one_not_evaluated_warning_when_it_has_local_li
     assert!(md101(&server, &untitled, "# A\n\nNo links.\n").await.is_empty());
 }
 
-/// `editorOnly` without a given config reads no config file: the project
-/// config with its own boundaries does not apply, and the boundaries from the
+/// `editorOnly` without a given config reads no config file. The project
+/// config with its own boundaries does not apply. The boundaries from the
 /// editor settings have no project root.
 #[tokio::test]
 async fn editor_only_gives_the_no_root_message_for_boundaries_from_the_editor() {
