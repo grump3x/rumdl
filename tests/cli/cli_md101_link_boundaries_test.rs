@@ -548,3 +548,52 @@ fn a_closed_world_batch_checks_a_supplied_only_target_by_its_workspace_path() {
         without_target.stdout
     );
 }
+
+/// Markdown linted inside another file is not a document for MD101, as for
+/// MD057: no boundary warning and no not-evaluated warning.
+#[test]
+fn an_embedded_markdown_block_gives_no_warning() {
+    let (_temp, ws) = workspace(
+        &format!(
+            "{ENABLE}{BOUNDARY}\n[code-block-tools]\nenabled = true\n\n[code-block-tools.languages.markdown]\nlint = [\"rumdl\"]\n"
+        ),
+        &[
+            ("specs/s.md", "# Spec\n"),
+            (
+                "docs/user/a.md",
+                "# A\n\n```markdown\n#Heading\n\n[s](../../specs/s.md)\n```\n",
+            ),
+        ],
+    );
+
+    let run = check(&ws, &["docs/user/a.md"]);
+
+    assert!(
+        run.stdout.contains("[MD018]"),
+        "control: the block is linted\n{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(run.md101("").is_empty(), "{}", run.stdout);
+}
+
+#[test]
+fn a_rust_doc_comment_gives_no_warning() {
+    let (_temp, ws) = workspace(
+        &format!("{ENABLE}[[MD101.boundaries]]\nsource = [\"**\"]\ndeny = [\"specs/**\"]\n"),
+        &[
+            ("specs/s.md", "# Spec\n"),
+            ("src/lib.rs", "//! #Heading\n//!\n//! See [s](../specs/s.md).\n"),
+        ],
+    );
+
+    let run = check(&ws, &["src/lib.rs"]);
+
+    assert!(
+        run.stdout.contains("[MD018]"),
+        "control: the doc comment is linted\n{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(run.md101("").is_empty(), "{}", run.stdout);
+}
