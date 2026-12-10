@@ -845,3 +845,82 @@ fn a_source_outside_the_project_root_gives_one_outside_root_message() {
         run.stderr
     );
 }
+
+/// A markdownlint config with the boundaries of `source` and `deny`.
+fn markdownlint_config(source: &str, deny: &str) -> String {
+    format!(r#"{{"MD101": {{"boundaries": [{{"source": ["{source}"], "deny": ["{deny}"]}}]}}}}"#)
+}
+
+/// A discovered markdownlint config has no `project_root` (CLI2 semantics).
+/// The globs anchor at the nearest `.git` above the config file.
+#[test]
+fn a_markdownlint_config_next_to_git_anchors_the_globs_at_its_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let ws = temp.path().canonicalize().unwrap().join("ws");
+    fs::create_dir_all(ws.join(".git")).unwrap();
+    write(
+        &ws,
+        &[
+            (".markdownlint.json", &markdownlint_config("docs/user/**", "specs/**")),
+            ("specs/s.md", "# Spec\n"),
+            ("docs/user/a.md", "# A\n\n[s](../../specs/s.md)\n"),
+        ],
+    );
+
+    let run = check(&ws, &["--enable", "MD101", "docs/user/a.md"]);
+
+    assert_eq!(
+        run.md101(""),
+        ["docs/user/a.md:3:5: [MD101] Link to 'specs/s.md' crosses boundary 'specs/**'"],
+        "{}",
+        run.stderr
+    );
+}
+
+/// `.git` is above the directory of the markdownlint config. The globs anchor
+/// at the `.git` directory, from the config directory and from below it.
+#[test]
+fn a_markdownlint_config_below_git_anchors_the_globs_at_git_from_every_working_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::create_dir(root.join(".git")).unwrap();
+    let ws = root.join("ws");
+    write(
+        &ws,
+        &[
+            ("specs/s.md", "# Spec\n"),
+            ("docs/user/a.md", "# A\n\n[s](../../specs/s.md)\n"),
+        ],
+    );
+    let crossing = ":3:5: [MD101] Link to 'ws/specs/s.md' crosses boundary 'ws/specs/**'";
+
+    for (source, crosses) in [("docs/user/**", false), ("ws/docs/user/**", true)] {
+        write(
+            &ws,
+            &[(".markdownlint.json", &markdownlint_config(source, "ws/specs/**"))],
+        );
+        let expected = |path: &str| -> Vec<String> {
+            if crosses {
+                vec![format!("{path}{crossing}")]
+            } else {
+                vec![]
+            }
+        };
+
+        let from_config_dir = check(&ws, &["--enable", "MD101", "docs/user/a.md"]);
+        let from_below = check(&ws.join("docs"), &["--enable", "MD101", "user/a.md"]);
+
+        assert_eq!(
+            from_config_dir.md101(""),
+            expected("docs/user/a.md"),
+            "{source}: {}",
+            from_config_dir.stderr
+        );
+        assert_eq!(
+            from_below.md101(""),
+            expected("user/a.md"),
+            "{source}: {}",
+            from_below.stderr
+        );
+    }
+}

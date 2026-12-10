@@ -171,8 +171,11 @@ pub struct MD101LinkBoundaries {
     config_errors: Vec<String>,
     md057: MD057Config,
     resolver: LinkResolver,
-    /// The config the rule is built from. Its project root anchors the globs.
-    config: Arc<Config>,
+    /// The root that the globs anchor at: the markdownlint root of the config,
+    /// else its project root.
+    glob_root: Option<PathBuf>,
+    /// `glob_root` in canonical form. `None` when it cannot be canonicalized.
+    canonical_glob_root: Option<PathBuf>,
 }
 
 impl MD101LinkBoundaries {
@@ -188,25 +191,38 @@ impl MD101LinkBoundaries {
                 }
             }
         }
-        let config = Arc::new(config.clone());
-        let md057 = crate::rule_config_serde::load_rule_config::<MD057Config>(&config);
+        let glob_root = config.markdownlint_root.clone().or_else(|| config.project_root.clone());
+        let canonical_glob_root = glob_root
+            .as_deref()
+            .and_then(crate::discovery::canonicalize_for_matching);
+        let md057 = crate::rule_config_serde::load_rule_config::<MD057Config>(config);
         Self {
             boundaries,
             config_errors,
-            resolver: LinkResolver::new(md057.clone(), Some(Arc::clone(&config))),
+            resolver: LinkResolver::new(md057.clone(), Some(Arc::new(config.clone()))),
             md057,
-            config,
+            glob_root,
+            canonical_glob_root,
         }
     }
 
-    /// The source file with its path relative to the project root, or why
-    /// there is none.
+    /// `path` relative to the glob root, resolved as `per-file-*` resolves
+    /// it. `None` when there is no glob root or the path is outside it.
+    fn root_relative_path(&self, path: &Path) -> Option<PathBuf> {
+        let root = self.canonical_glob_root.as_deref()?;
+        crate::discovery::resolve_for_matching(path)
+            .strip_prefix(root)
+            .ok()
+            .map(Path::to_path_buf)
+    }
+
+    /// The source file with its path relative to the glob root, or why there
+    /// is none.
     fn source_path<'p>(&self, source_file: Option<&'p Path>) -> Result<(&'p Path, PathBuf), NoRoot> {
         let source_file = source_file.ok_or(NoRoot::NoPath)?;
-        let root = self.config.project_root.as_ref().ok_or(NoRoot::NoProjectRoot)?;
+        let root = self.glob_root.as_ref().ok_or(NoRoot::NoProjectRoot)?;
         let source = self
-            .config
-            .project_relative_path(source_file)
+            .root_relative_path(source_file)
             .ok_or_else(|| NoRoot::OutsideRoot(root.clone()))?;
         Ok((source_file, source))
     }
@@ -223,7 +239,7 @@ impl MD101LinkBoundaries {
     /// the project root, spelled with `/`, and whether it is a directory on
     /// disk. `None` when the target is outside the project root.
     fn matched_target(&self, target: &Path, origin: TargetOrigin) -> Option<(String, bool)> {
-        let path = self.config.project_relative_path(target)?;
+        let path = self.root_relative_path(target)?;
         Some((slash_path(&path), origin == TargetOrigin::Disk && target.is_dir()))
     }
 
@@ -992,6 +1008,74 @@ mod tests {
             project
                 .check(&config, "docs/user/a.md", "[s](../../specs/s.md)")
                 .is_empty()
+        );
+    }
+
+    /// The rule built from a config whose project root is `root`.
+    fn rule_with_root(root: &Path) -> MD101LinkBoundaries {
+        let mut config = Config::default();
+        config.project_root = Some(root.to_path_buf());
+        MD101LinkBoundaries::new(&config)
+    }
+
+    #[test]
+    fn a_path_is_relative_to_the_glob_root_as_per_file_patterns_see_it() {
+        let project = Project::new(&["docs/guide.md"]);
+        let rule = rule_with_root(&project.root);
+
+        for (path, relative) in [
+            ("docs/guide.md", "docs/guide.md"),
+            ("docs/new/ghost.md", "docs/new/ghost.md"),
+            ("docs/../docs/guide.md", "docs/guide.md"),
+        ] {
+            assert_eq!(
+                rule.root_relative_path(&project.root.join(path)),
+                Some(PathBuf::from(relative)),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_outside_the_glob_root_has_no_working_directory_fallback() {
+        let project = Project::new(&[]);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let file = elsewhere.path().join("guide.md");
+        fs::write(&file, "# Guide\n").unwrap();
+
+        assert_eq!(rule_with_root(&project.root).root_relative_path(&file), None);
+        assert_eq!(
+            MD101LinkBoundaries::new(&Config::default()).root_relative_path(&file),
+            None
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_relative_path_is_read_from_the_working_directory() {
+        let project = Project::new(&["docs/guide.md"]);
+        let rule = rule_with_root(&project.root);
+
+        let prev_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(project.root.join("docs")).unwrap();
+        let result = std::panic::catch_unwind(|| rule.root_relative_path(Path::new("guide.md")));
+        std::env::set_current_dir(&prev_cwd).unwrap();
+
+        assert_eq!(result.unwrap(), Some(PathBuf::from("docs/guide.md")));
+    }
+
+    /// Discovery leaves `project_root` unset for a markdownlint config. When
+    /// both roots are set, the globs anchor at the markdownlint root.
+    #[test]
+    fn the_globs_anchor_at_the_markdownlint_root_before_the_project_root() {
+        let project = Project::new(&["ws/specs/s.md"]);
+        let mut config = project.config("[[MD101.boundaries]]\nsource = [\"ws/docs/**\"]\ndeny = [\"ws/specs/**\"]\n");
+        config.project_root = Some(project.root.join("ws"));
+        config.markdownlint_root = Some(project.root.clone());
+
+        assert_eq!(
+            project.messages(&config, "ws/docs/a.md", "[s](../specs/s.md)"),
+            ["Link to 'ws/specs/s.md' crosses boundary 'ws/specs/**'"]
         );
     }
 }

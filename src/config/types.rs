@@ -134,6 +134,12 @@ pub struct Config {
     #[serde(skip)]
     pub project_root: Option<std::path::PathBuf>,
 
+    /// The root of a discovered markdownlint config: the nearest `.git` above
+    /// the config file, else its directory. Discovery leaves `project_root`
+    /// unset for such a config (CLI2 semantics), and MD101 anchors its globs here.
+    #[serde(skip)]
+    pub markdownlint_root: Option<std::path::PathBuf>,
+
     #[serde(skip)]
     #[schemars(skip)]
     pub(super) per_file_ignores_cache: Arc<OnceLock<PerFileIgnoreCache>>,
@@ -198,6 +204,7 @@ impl PartialEq for Config {
             && self.code_block_tools == other.code_block_tools
             && self.rules == other.rules
             && self.project_root == other.project_root
+            && self.markdownlint_root == other.markdownlint_root
     }
 }
 
@@ -388,24 +395,6 @@ impl Config {
                     .and_then(crate::discovery::canonicalize_for_matching)
             })
             .as_deref()
-    }
-
-    /// `path` relative to the project root, in the form that `per-file-*`
-    /// patterns match. `None` when there is no project root or the path is
-    /// outside it.
-    ///
-    /// The path is resolved as [`crate::discovery::resolve_for_matching`]
-    /// resolves it. A relative path starts from the working directory.
-    /// Symlinks and `..` segments are followed. A missing path resolves
-    /// through its deepest existing ancestor. Unlike the `per-file-*` matching,
-    /// a path outside the project root does not fall back to the working
-    /// directory.
-    pub fn project_relative_path(&self, path: &Path) -> Option<PathBuf> {
-        let root = self.canonical_project_root()?;
-        crate::discovery::resolve_for_matching(path)
-            .strip_prefix(root)
-            .ok()
-            .map(Path::to_path_buf)
     }
 
     /// Get the set of rules that should be ignored for a specific file based on per-file-ignores configuration
