@@ -85,9 +85,9 @@ fn reset_file_existence_cache() {
     FILE_EXISTENCE_CACHE.with_borrow_mut(HashMap::clear);
 }
 
-/// Starts a fresh view of the filesystem for the link resolutions that follow
-/// on this thread, so they do not read what an earlier document learned. The
-/// view lasts until the returned guard is dropped.
+/// Starts a fresh view of the filesystem for the next link resolutions on this
+/// thread. Then they do not read what an earlier document learned. The view
+/// lasts until the returned guard is dropped.
 ///
 /// MD057 `check` calls it, and so must any other rule that resolves the links
 /// of a document.
