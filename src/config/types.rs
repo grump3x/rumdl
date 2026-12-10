@@ -391,14 +391,15 @@ impl Config {
     }
 
     /// `path` relative to the project root, in the form that `per-file-*`
-    /// patterns match, or `None` when there is no project root or the path is
+    /// patterns match. `None` when there is no project root or the path is
     /// outside it.
     ///
     /// The path is resolved as [`crate::discovery::resolve_for_matching`]
-    /// resolves it: a relative path from the working directory, symlinks and
-    /// `..` segments followed, and a missing path through its deepest existing
-    /// ancestor. Unlike the `per-file-*` matching, a path outside the project
-    /// root does not fall back to the working directory.
+    /// resolves it. A relative path starts from the working directory.
+    /// Symlinks and `..` segments are followed. A missing path resolves
+    /// through its deepest existing ancestor. Unlike the `per-file-*` matching,
+    /// a path outside the project root does not fall back to the working
+    /// directory.
     pub fn project_relative_path(&self, path: &Path) -> Option<PathBuf> {
         let root = self.canonical_project_root()?;
         crate::discovery::resolve_for_matching(path)
