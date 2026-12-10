@@ -379,6 +379,41 @@ fn the_same_bytes_inside_and_outside_source_give_different_results_cold_and_warm
     }
 }
 
+/// Both files are in the `source` of a boundary, and their link selects the
+/// same target. Only the source path tells their fingerprints apart, so a
+/// warm run that gave one file the result of the other shows the wrong reason.
+#[test]
+fn the_same_bytes_in_the_source_of_two_boundaries_give_different_results_cold_and_warm() {
+    let content = "# A\n\n[s](../../specs/s.md)\n";
+    let config = format!(
+        "{MD101_ONLY}{}{}",
+        "[[MD101.boundaries]]\nsource = [\"docs/user/**\"]\ndeny = [\"specs/**\"]\nreason = \"user docs\"\n",
+        "[[MD101.boundaries]]\nsource = [\"docs/dev/**\"]\ndeny = [\"specs/**\"]\nreason = \"dev docs\"\n",
+    );
+    let (_temp, ws) = workspace(
+        &config,
+        &[
+            ("specs/s.md", "# Spec\n"),
+            ("docs/user/a.md", content),
+            ("docs/dev/a.md", content),
+        ],
+    );
+    let expected = [
+        "docs/dev/a.md:3:5: [MD101] Link to 'specs/s.md' crosses boundary 'specs/**': dev docs",
+        "docs/user/a.md:3:5: [MD101] Link to 'specs/s.md' crosses boundary 'specs/**': user docs",
+    ];
+
+    for run in 1..=3 {
+        let result = cached_check(&ws);
+        assert_eq!(result.md101(""), expected, "run {run}");
+        assert!(
+            !result.stdout.contains("cross-file dependency state is unavailable"),
+            "run {run} must validate the cache by the fingerprint:\n{}",
+            result.stdout
+        );
+    }
+}
+
 #[test]
 fn an_unchanged_workspace_stays_a_cache_hit() {
     let (_temp, ws) = workspace(
