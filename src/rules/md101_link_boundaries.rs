@@ -260,8 +260,8 @@ impl MD101LinkBoundaries {
     }
 
     /// A resolved target as the globs match it. That is its path relative to
-    /// the project root, spelled with `/`, and whether it is a directory on
-    /// disk. `None` when the target is outside the project root.
+    /// the glob root, spelled with `/`, and whether it is a directory on
+    /// disk. `None` when the target is outside the glob root.
     fn matched_target(&self, target: &Path, origin: TargetOrigin) -> Option<(String, bool)> {
         let path = self.root_relative_path(target)?;
         Some((slash_path(&path), origin == TargetOrigin::Disk && target.is_dir()))
@@ -402,7 +402,7 @@ impl Rule for MD101LinkBoundaries {
 
     /// The result depends on the source path and on the target that each link
     /// candidate selects. The fingerprint hashes the source path relative to
-    /// the project root. When a boundary applies to the source, it also
+    /// the glob root. When a boundary applies to the source, it also
     /// hashes each target as the globs match it.
     #[cfg(feature = "blake3")]
     fn cache_dependency_fingerprint(

@@ -556,10 +556,10 @@ fn withhold_unquotable_text(fragment: &mut SourcedConfigFragment, display_path: 
         rule.withheld_keys = rule.values.keys().cloned().collect();
     }
 
-    // A key in a table of an array option, such as `reasn` in a
-    // `[[MD101.boundaries]]` table, is text out of this file too when the rule
-    // does not know it. As in `withhold_unknown_options`, the key goes and one
-    // entry keeps the validator's warning.
+    // A rule does not know some keys in a table of an array option, such as
+    // `reasn` in a `[[MD101.boundaries]]` table. Such a key is text out of this
+    // file too. As in `withhold_unknown_options`, the key goes and one entry
+    // keeps the validator's warning.
     let registry = super::registry::default_registry();
     for (rule_name, rule) in &mut fragment.rules {
         let mut removed = false;

@@ -461,8 +461,7 @@ fn validate_config_sourced_impl(
 /// key as `boundaries.reasn`.
 ///
 /// The parser already removed such a key from a file reached through
-/// `extends` and recorded its warning, because the key is text out of that
-/// file.
+/// `extends`, and recorded its warning. The key is text out of that file.
 fn unknown_table_array_keys(
     rule: &str,
     key: &str,
