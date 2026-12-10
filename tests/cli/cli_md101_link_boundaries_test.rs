@@ -401,6 +401,44 @@ fn an_unchanged_workspace_stays_a_cache_hit() {
     assert_eq!(warm.md101("").len(), 1, "{}", warm.stdout);
 }
 
+/// With MD057 enabled, the file's cache state combines the fingerprints of
+/// both rules.
+#[test]
+fn with_mdzerofiveseven_enabled_an_unchanged_workspace_stays_a_cache_hit() {
+    let (_temp, ws) = workspace(
+        &format!("{ENABLE}{BOUNDARY}"),
+        &[
+            ("specs/s.md", "# Spec\n"),
+            ("docs/user/a.md", "# A\n\n[s](../../specs/s.md)\n"),
+            ("docs/user/b.md", "# B\n\n[m](../../specs/missing.md)\n"),
+        ],
+    );
+
+    let cold = cached_check(&ws);
+    let warm = cached_check(&ws);
+
+    assert_eq!(cache_results(&warm, &ws), ["hit docs/user/a.md", "hit docs/user/b.md"]);
+    assert_eq!(
+        warm.stdout.lines().filter(|line| line.contains("[MD057]")).count(),
+        1,
+        "{}",
+        warm.stdout
+    );
+    assert_eq!(warm.md101(""), cold.md101(""));
+    assert_eq!(warm.md101("").len(), 1, "{}", warm.stdout);
+
+    write(&ws, &[("specs/missing.md", "# Now here\n")]);
+    let appeared = cached_check(&ws);
+    assert_eq!(
+        cache_results(&appeared, &ws),
+        [
+            "hit docs/user/a.md",
+            "miss docs/user/b.md: cross-file dependency state changed"
+        ]
+    );
+    assert_eq!(appeared.md101("").len(), 2, "{}", appeared.stdout);
+}
+
 #[test]
 fn a_target_that_appears_or_disappears_invalidates_the_cache_entry() {
     let (_temp, ws) = workspace(
