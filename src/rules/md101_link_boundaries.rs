@@ -13,7 +13,7 @@ use crate::rules::md057_existing_relative_links::{begin_resolution_scope, link_c
 use crate::rules::{LinkResolution, LinkResolver, MD057Config, TargetOrigin};
 use globset::GlobMatcher;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 /// One boundary: the files in `source` must not link to the targets in `deny`.
@@ -183,14 +183,6 @@ impl MD101LinkBoundaries {
             fix: None,
         }
     }
-
-    /// The path of a resolved target relative to the project root, or `None`
-    /// when the target is outside the root.
-    fn target_path(&self, target: &Path, origin: TargetOrigin) -> Option<PathBuf> {
-        match origin {
-            TargetOrigin::Disk | TargetOrigin::Supplied => self.config.project_relative_path(target),
-        }
-    }
 }
 
 impl Rule for MD101LinkBoundaries {
@@ -244,7 +236,7 @@ impl Rule for MD101LinkBoundaries {
             else {
                 continue;
             };
-            let Some(target_path) = self.target_path(&target, origin) else {
+            let Some(target_path) = self.config.project_relative_path(&target) else {
                 continue;
             };
             let target_path = slash_path(&target_path);
@@ -310,6 +302,7 @@ mod tests {
     use super::*;
     use crate::config::{MarkdownFlavor, RuleConfig as RuleSection};
     use std::fs;
+    use std::path::PathBuf;
 
     /// A project with `.git` at its root and the given files in it.
     struct Project {
