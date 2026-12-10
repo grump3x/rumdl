@@ -839,7 +839,7 @@ fn boundaries_from_a_user_config_alone_give_one_no_project_root_message() {
     assert_eq!(
         run.md101(""),
         [
-            "docs/user/a.md:1:1: [MD101] Link boundaries were not evaluated: no project config file gives them a project root. Put the boundaries in a .rumdl.toml or pyproject.toml in the project. Do not use --no-config. Under editorOnly, set configPath to that file"
+            "docs/user/a.md:1:1: [MD101] Link boundaries were not evaluated: no project config file gives them a project root. Put the boundaries in a .rumdl.toml, pyproject.toml or markdownlint config in the project. Do not use --no-config. Under editorOnly, set configPath to that file"
         ],
         "{}",
         run.stderr
