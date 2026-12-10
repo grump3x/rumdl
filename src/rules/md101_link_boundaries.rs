@@ -146,9 +146,13 @@ impl NoRoot {
             Self::NoPath => "the document has no file path, so no project config applies to it. \
                 Give the path with --stdin-filename, or save the document in its project"
                 .to_string(),
-            Self::NoProjectRoot => "no project config gives them a project root. \
+            // One text for every mode the rule cannot tell apart: a user
+            // config alone, `editorOnly` without `configPath`, and
+            // `rumdl server --no-config`.
+            Self::NoProjectRoot => "no project config file gives them a project root. \
                 Put the boundaries in a .rumdl.toml or pyproject.toml in the project, \
-                or give that config with --config (configPath in the editor)"
+                and let rumdl read that file: do not use --no-config, \
+                and under editorOnly set configPath to it"
                 .to_string(),
             Self::OutsideRoot(root) => format!(
                 "the file is outside the project root '{}'. \
@@ -892,9 +896,9 @@ mod tests {
                 "[s](../../specs/s.md)\n"
             ),
             [
-                "Link boundaries were not evaluated: no project config gives them a project root. \
+                "Link boundaries were not evaluated: no project config file gives them a project root. \
                  Put the boundaries in a .rumdl.toml or pyproject.toml in the project, \
-                 or give that config with --config (configPath in the editor)"
+                 and let rumdl read that file: do not use --no-config, and under editorOnly set configPath to it"
             ]
         );
     }

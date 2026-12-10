@@ -597,3 +597,63 @@ fn a_rust_doc_comment_gives_no_warning() {
     );
     assert!(run.md101("").is_empty(), "{}", run.stdout);
 }
+
+/// No `.git` and no project config: the boundaries come from the user config
+/// alone and have no project root.
+#[test]
+fn boundaries_from_a_user_config_alone_give_one_no_project_root_message() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    write(
+        &dir,
+        &[
+            (".home/.config/rumdl/rumdl.toml", &format!("{ENABLE}{BOUNDARY}")),
+            ("specs/s.md", "# Spec\n"),
+            ("docs/user/a.md", "# A\n\n[s](../../specs/s.md) [t](../../specs/t.md)\n"),
+        ],
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+        .current_dir(&dir)
+        .env("HOME", dir.join(".home"))
+        .env("XDG_CONFIG_HOME", dir.join(".home/.config"))
+        .args(["check", "--no-cache", "docs/user/a.md"])
+        .output()
+        .unwrap();
+    let run = Run {
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    };
+
+    assert_eq!(
+        run.md101(""),
+        [
+            "docs/user/a.md:1:1: [MD101] Link boundaries were not evaluated: no project config file gives them a project root. Put the boundaries in a .rumdl.toml or pyproject.toml in the project, and let rumdl read that file: do not use --no-config, and under editorOnly set configPath to it"
+        ],
+        "{}",
+        run.stderr
+    );
+    assert_eq!(run.code, Some(1));
+}
+
+/// The project root of a config given with `--config` is the nearest `.git`
+/// above the config file. A file outside it gets one message that names it.
+#[test]
+fn a_source_outside_the_project_root_gives_one_outside_root_message() {
+    let (_temp, ws) = workspace(&format!("{ENABLE}{BOUNDARY}"), &[("specs/s.md", "# Spec\n")]);
+    let parent = ws.parent().unwrap();
+    write(parent, &[("outside/a.md", "# A\n\n[s](../ws/specs/s.md)\n")]);
+
+    let run = check(parent, &["--config", "ws/.rumdl.toml", "outside/a.md"]);
+
+    assert_eq!(
+        run.md101(""),
+        [format!(
+            "outside/a.md:1:1: [MD101] Link boundaries were not evaluated: the file is outside the project root '{}'. Lint it with a .rumdl.toml or pyproject.toml in its own project",
+            ws.display()
+        )],
+        "{}",
+        run.stderr
+    );
+}
