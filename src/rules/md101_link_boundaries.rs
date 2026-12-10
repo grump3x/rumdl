@@ -60,7 +60,6 @@ struct DenyPattern {
 #[derive(Debug, Clone)]
 struct Boundary {
     source: Vec<GlobMatcher>,
-    /// Each deny pattern as written, with its matcher.
     deny: Vec<DenyPattern>,
     reason: Option<String>,
 }
