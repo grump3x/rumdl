@@ -492,6 +492,55 @@ fn a_target_that_changes_the_selected_file_invalidates_the_cache_entry() {
     assert_eq!(cached_check(&ws).md101(""), crossing);
 }
 
+/// The project config has no boundaries. The document sets them in an inline
+/// `rumdl-configure-file` comment, so its cache state must come from them.
+#[test]
+fn a_target_that_appears_invalidates_the_cache_entry_with_inline_boundaries() {
+    let content = concat!(
+        r#"<!-- rumdl-configure-file { "MD101": { "boundaries": [ { "source": ["docs/**"], "deny": ["specs/**"] } ] } } -->"#,
+        "\n\n# A\n\n[s](../specs/s.md)\n"
+    );
+    let (_temp, ws) = workspace(MD101_ONLY, &[("docs/a.md", content)]);
+    let crossing = ["docs/a.md:5:5: [MD101] Link to 'specs/s.md' crosses boundary 'specs/**'"];
+
+    assert!(cached_check(&ws).md101("").is_empty(), "control: the target is missing");
+
+    write(&ws, &[("specs/s.md", "# Spec\n")]);
+    let appeared = cached_check(&ws);
+    assert_eq!(appeared.md101(""), crossing, "{}", appeared.stdout);
+    assert_eq!(
+        cache_results(&appeared, &ws),
+        ["miss docs/a.md: cross-file dependency state changed"]
+    );
+
+    let unchanged = cached_check(&ws);
+    assert_eq!(unchanged.md101(""), crossing);
+    assert_eq!(cache_results(&unchanged, &ws), ["hit docs/a.md"]);
+}
+
+/// The project config has boundaries, but none of them applies to the
+/// source. The inline boundary applies to it, so the cache state must come
+/// from the inline boundary.
+#[test]
+fn inline_boundaries_replace_the_configured_ones_in_the_cache_state() {
+    let content = concat!(
+        r#"<!-- rumdl-configure-file { "MD101": { "boundaries": [ { "source": ["docs/**"], "deny": ["specs/**"] } ] } } -->"#,
+        "\n\n# A\n\n[s](../specs/s.md)\n"
+    );
+    let (_temp, ws) = workspace(&format!("{MD101_ONLY}{BOUNDARY}"), &[("docs/a.md", content)]);
+
+    assert!(cached_check(&ws).md101("").is_empty(), "control: the target is missing");
+
+    write(&ws, &[("specs/s.md", "# Spec\n")]);
+    let appeared = cached_check(&ws);
+    assert_eq!(
+        appeared.md101(""),
+        ["docs/a.md:5:5: [MD101] Link to 'specs/s.md' crosses boundary 'specs/**'"],
+        "{}",
+        appeared.stdout
+    );
+}
+
 #[test]
 fn stdin_without_a_filename_gives_one_not_evaluated_warning_for_a_document_with_local_links() {
     let (_temp, ws) = workspace(&format!("{ENABLE}{BOUNDARY}"), &[("specs/s.md", "# Spec\n")]);

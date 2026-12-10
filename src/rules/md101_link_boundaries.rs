@@ -351,11 +351,12 @@ impl Rule for MD101LinkBoundaries {
     }
 
     /// Puts the link candidates into the index, so that the fingerprint can
-    /// hash their targets also when MD057 is disabled.
+    /// hash their targets also when MD057 is disabled. The index comes from
+    /// the configured rule, but the fingerprint can come from the rule that an
+    /// inline `rumdl-configure-file` comment rebuilds. Thus the candidates go
+    /// into the index also when the configured rule has no boundaries.
     fn contribute_to_index(&self, ctx: &LintContext, index: &mut FileIndex) {
-        if !self.boundaries.is_empty() {
-            contribute_link_targets(ctx, index);
-        }
+        contribute_link_targets(ctx, index);
     }
 
     /// The result depends on the source path and on the target that each link
