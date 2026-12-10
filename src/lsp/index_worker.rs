@@ -250,9 +250,9 @@ impl IndexWorker {
             let index = self.workspace_index.read().await;
             index.get_file(path).cloned()
         };
-        // A file new to the index can be a link target that appears on disk,
-        // and the reverse dependencies do not name every link that can
-        // resolve to it (see `files_with_link_targets`).
+        // A file new to the index can be a link target that appears on disk.
+        // The reverse dependencies do not name every link to it (see
+        // `files_with_link_targets`).
         let appeared = previous.is_none();
         let changed = previous
             .as_ref()
@@ -357,7 +357,8 @@ impl IndexWorker {
             index.files_with_link_targets()
         };
 
-        // Request re-lint of dependent files (they now have broken links)
+        // Re-lint the dependents and every file with a local link target,
+        // because one of their links can resolve to the removed file.
         let dependents: std::collections::HashSet<PathBuf> = dependents.into_iter().chain(link_holders).collect();
         for dep_path in dependents {
             self.request_relint(RelintRequest::File(dep_path)).await;
