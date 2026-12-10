@@ -7,13 +7,14 @@
 
 use crate::config::Config;
 use crate::lint_context::LintContext;
-use crate::rule::{FixCapability, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
+use crate::rule::{CrossFileScope, FixCapability, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::rule_config_serde::RuleConfig;
-use crate::rules::md057_existing_relative_links::{begin_resolution_scope, link_candidates};
+use crate::rules::md057_existing_relative_links::{begin_resolution_scope, contribute_link_targets, link_candidates};
 use crate::rules::{LinkResolution, LinkResolver, MD057Config, TargetOrigin};
+use crate::workspace_index::FileIndex;
 use globset::GlobMatcher;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// One boundary: the files in `source` must not link to the targets in `deny`.
@@ -128,6 +129,37 @@ fn slash_path(path: &Path) -> String {
         .join("/")
 }
 
+/// Why the rule cannot evaluate the boundaries for a document.
+enum NoRoot {
+    /// Stdin without `--stdin-filename`, or an untitled editor buffer.
+    NoPath,
+    /// No project config applies: a user config alone, or an editor that
+    /// reads no config file.
+    NoProjectRoot,
+    /// The source file is outside the project root of its config.
+    OutsideRoot(PathBuf),
+}
+
+impl NoRoot {
+    fn message(&self) -> String {
+        let how = match self {
+            Self::NoPath => "the document has no file path, so no project config applies to it. \
+                Give the path with --stdin-filename, or save the document in its project"
+                .to_string(),
+            Self::NoProjectRoot => "no project config gives them a project root. \
+                Put the boundaries in a .rumdl.toml or pyproject.toml in the project, \
+                or give that config with --config (configPath in the editor)"
+                .to_string(),
+            Self::OutsideRoot(root) => format!(
+                "the file is outside the project root '{}'. \
+                 Lint it with a .rumdl.toml or pyproject.toml in its own project",
+                root.display()
+            ),
+        };
+        format!("Link boundaries were not evaluated: {how}")
+    }
+}
+
 /// Rule MD101: links must not cross a configured boundary.
 #[derive(Debug, Clone)]
 pub struct MD101LinkBoundaries {
@@ -162,6 +194,34 @@ impl MD101LinkBoundaries {
             md057,
             config,
         }
+    }
+
+    /// The source file with its path relative to the project root, or why
+    /// there is none.
+    fn source_path<'p>(&self, source_file: Option<&'p Path>) -> Result<(&'p Path, PathBuf), NoRoot> {
+        let source_file = source_file.ok_or(NoRoot::NoPath)?;
+        let root = self.config.project_root.as_ref().ok_or(NoRoot::NoProjectRoot)?;
+        let source = self
+            .config
+            .project_relative_path(source_file)
+            .ok_or_else(|| NoRoot::OutsideRoot(root.clone()))?;
+        Ok((source_file, source))
+    }
+
+    /// The boundaries whose `source` matches `source`.
+    fn boundaries_for(&self, source: &Path) -> Vec<&Boundary> {
+        self.boundaries
+            .iter()
+            .filter(|boundary| boundary.applies_to(source))
+            .collect()
+    }
+
+    /// A resolved target as the globs match it: its path relative to the
+    /// project root, spelled with `/`, and whether it is a directory on disk.
+    /// `None` when the target is outside the project root.
+    fn matched_target(&self, target: &Path, origin: TargetOrigin) -> Option<(String, bool)> {
+        let path = self.config.project_relative_path(target)?;
+        Some((slash_path(&path), origin == TargetOrigin::Disk && target.is_dir()))
     }
 
     fn warning(
@@ -211,36 +271,38 @@ impl Rule for MD101LinkBoundaries {
             .map(|error| self.warning(1, 1, 1, format!("[config error] {error}"), Severity::Error))
             .collect();
 
-        let Some(source_file) = ctx.source_file() else {
+        if self.boundaries.is_empty() {
             return Ok(warnings);
-        };
-        let Some(source) = self.config.project_relative_path(source_file) else {
-            return Ok(warnings);
-        };
-        let boundaries: Vec<&Boundary> = self
-            .boundaries
-            .iter()
-            .filter(|boundary| boundary.applies_to(&source))
+        }
+        let candidates: Vec<_> = link_candidates(ctx)
+            .into_iter()
+            .filter(|candidate| self.md057.admits(candidate))
             .collect();
+        if candidates.is_empty() {
+            return Ok(warnings);
+        }
+        let (source_file, source) = match self.source_path(ctx.source_file()) {
+            Ok(found) => found,
+            Err(no_root) => {
+                warnings.push(self.warning(1, 1, 1, no_root.message(), Severity::Warning));
+                return Ok(warnings);
+            }
+        };
+        let boundaries = self.boundaries_for(&source);
         if boundaries.is_empty() {
             return Ok(warnings);
         }
 
         let _resolution_scope = begin_resolution_scope();
         let document = self.resolver.for_document(source_file);
-        for candidate in link_candidates(ctx) {
-            if !self.md057.admits(&candidate) {
-                continue;
-            }
+        for candidate in candidates {
             let LinkResolution::Target(target, origin) = document.resolve(candidate.url, ctx.link_target_policy())
             else {
                 continue;
             };
-            let Some(target_path) = self.config.project_relative_path(&target) else {
+            let Some((target_path, is_dir)) = self.matched_target(&target, origin) else {
                 continue;
             };
-            let target_path = slash_path(&target_path);
-            let is_dir = origin == TargetOrigin::Disk && target.is_dir();
             let Some((boundary, pattern)) = boundaries
                 .iter()
                 .find_map(|boundary| Some((*boundary, boundary.denied_by(&target_path, is_dir)?)))
@@ -280,20 +342,68 @@ impl Rule for MD101LinkBoundaries {
         Box::new(Self::new(config))
     }
 
-    /// The result depends on the source path and on the link targets on disk.
-    /// Until the rule hashes them, a file with boundaries is never read from
-    /// the cache.
+    fn cross_file_scope(&self) -> CrossFileScope {
+        CrossFileScope::Workspace
+    }
+
+    /// Puts the link candidates into the index, so that the fingerprint can
+    /// hash their targets also when MD057 is disabled.
+    fn contribute_to_index(&self, ctx: &LintContext, index: &mut FileIndex) {
+        if !self.boundaries.is_empty() {
+            contribute_link_targets(ctx, index);
+        }
+    }
+
+    /// The result depends on the source path and on the target that each link
+    /// candidate selects. The fingerprint hashes the source path relative to
+    /// the project root and, when a boundary applies to the source, each
+    /// target as the globs match it.
+    #[cfg(feature = "blake3")]
     fn cache_dependency_fingerprint(
         &self,
-        _source_file: &Path,
+        source_file: &Path,
         _flavor: crate::config::MarkdownFlavor,
-        _file_index: Option<&crate::workspace_index::FileIndex>,
+        file_index: Option<&FileIndex>,
     ) -> crate::rule::CacheDependency {
         if self.boundaries.is_empty() {
-            crate::rule::CacheDependency::NotRequired
-        } else {
-            crate::rule::CacheDependency::Unavailable
+            return crate::rule::CacheDependency::NotRequired;
         }
+        let Some(file_index) = file_index else {
+            return crate::rule::CacheDependency::Unavailable;
+        };
+        let mut hasher = blake3::Hasher::new();
+        let mut hash = |part: &[u8]| {
+            hasher.update(&(part.len() as u64).to_le_bytes());
+            hasher.update(part);
+        };
+        hash(b"rumdl-md101-dependencies-v1");
+        let source = match self.source_path(Some(source_file)) {
+            Ok((_, source)) => source,
+            Err(no_root) => {
+                hash(no_root.message().as_bytes());
+                return crate::rule::CacheDependency::Fingerprint(hasher.finalize().to_hex().to_string());
+            }
+        };
+        hash(slash_path(&source).as_bytes());
+        if !self.boundaries_for(&source).is_empty() {
+            let _resolution_scope = begin_resolution_scope();
+            let document = self.resolver.for_document(source_file);
+            for dependency in &file_index.md057_link_targets {
+                hash(dependency.target.as_bytes());
+                match document.resolve(&dependency.target, None) {
+                    LinkResolution::Target(target, origin) => match self.matched_target(&target, origin) {
+                        Some((path, is_dir)) => {
+                            hash(if is_dir { b"directory" } else { b"file" });
+                            hash(path.as_bytes());
+                        }
+                        None => hash(b"outside"),
+                    },
+                    LinkResolution::Missing => hash(b"missing"),
+                    LinkResolution::Unchecked => hash(b"unchecked"),
+                }
+            }
+        }
+        crate::rule::CacheDependency::Fingerprint(hasher.finalize().to_hex().to_string())
     }
 }
 
@@ -710,8 +820,87 @@ mod tests {
         assert_eq!(warnings[0].severity, Severity::Error);
     }
 
+    /// The no-root warnings of the rule built from `config` for `content` at
+    /// `source`, which can be `None` (stdin without `--stdin-filename`, an
+    /// untitled editor buffer).
+    fn not_evaluated(config: &Config, source: Option<PathBuf>, content: &str) -> Vec<String> {
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, source);
+        MD101LinkBoundaries::from_config(config)
+            .check(&ctx)
+            .unwrap()
+            .into_iter()
+            .filter(|warning| warning.message.starts_with("Link boundaries were not evaluated"))
+            .map(|warning| {
+                assert_eq!((warning.line, warning.column), (1, 1));
+                assert_eq!(warning.severity, Severity::Warning);
+                warning.message
+            })
+            .collect()
+    }
+
     #[test]
-    fn a_source_outside_the_project_root_is_not_checked() {
+    fn a_document_without_a_path_gives_one_not_evaluated_warning() {
+        let project = Project::new(&["specs/s.md"]);
+        let config = project.config(USER_DOCS_TO_SPECS);
+
+        assert_eq!(
+            not_evaluated(&config, None, "[a](specs/s.md) [b](other.md)\n\n![c](c.png)\n"),
+            [
+                "Link boundaries were not evaluated: the document has no file path, so no project config applies to it. \
+                 Give the path with --stdin-filename, or save the document in its project"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_document_without_local_links_gives_no_not_evaluated_warning() {
+        let project = Project::new(&[]);
+        let config = project.config(USER_DOCS_TO_SPECS);
+
+        for content in [
+            "No links.\n",
+            "[e](https://example.com/specs/s.md) [f](#heading)\n",
+            "<!-- [c](specs/s.md) -->\n",
+        ] {
+            assert!(not_evaluated(&config, None, content).is_empty(), "{content}");
+        }
+    }
+
+    #[test]
+    fn a_document_without_a_path_and_without_boundaries_gives_no_warning() {
+        let project = Project::new(&[]);
+
+        for sections in ["", "[[MD101.boundaries]]\nsource = [\"docs/**\"]\ndeny = []\n"] {
+            let config = project.config(sections);
+            assert!(
+                not_evaluated(&config, None, "[s](specs/s.md)\n").is_empty(),
+                "{sections}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_config_without_a_project_root_gives_one_not_evaluated_warning() {
+        let project = Project::new(&["specs/s.md"]);
+        let mut config = project.config(USER_DOCS_TO_SPECS);
+        config.project_root = None;
+
+        assert_eq!(
+            not_evaluated(
+                &config,
+                Some(project.root.join("docs/user/a.md")),
+                "[s](../../specs/s.md)\n"
+            ),
+            [
+                "Link boundaries were not evaluated: no project config gives them a project root. \
+                 Put the boundaries in a .rumdl.toml or pyproject.toml in the project, \
+                 or give that config with --config (configPath in the editor)"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_source_outside_the_project_root_gives_one_not_evaluated_warning() {
         let project = Project::new(&["specs/s.md"]);
         let config = project.config(
             r#"
@@ -724,13 +913,14 @@ mod tests {
         let source = elsewhere.path().join("a.md");
         let content = format!("[s]({})\n", project.root.join("specs/s.md").display());
         fs::write(&source, &content).unwrap();
-        let ctx = LintContext::new(&content, MarkdownFlavor::Standard, Some(source));
 
-        assert!(
-            MD101LinkBoundaries::from_config(&config)
-                .check(&ctx)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            not_evaluated(&config, Some(source), &content),
+            [format!(
+                "Link boundaries were not evaluated: the file is outside the project root '{}'. \
+                 Lint it with a .rumdl.toml or pyproject.toml in its own project",
+                project.root.display()
+            )]
         );
     }
 
@@ -785,25 +975,6 @@ mod tests {
             project
                 .check(&config, "docs/user/a.md", "[s](../../specs/s.md)")
                 .is_empty()
-        );
-    }
-
-    #[test]
-    fn a_file_with_boundaries_is_never_read_from_the_cache() {
-        let project = Project::new(&[]);
-        let source = project.root.join("docs/a.md");
-        let fingerprint = |sections: &str| {
-            MD101LinkBoundaries::from_config(&project.config(sections)).cache_dependency_fingerprint(
-                &source,
-                MarkdownFlavor::Standard,
-                None,
-            )
-        };
-
-        assert_eq!(fingerprint(""), crate::rule::CacheDependency::NotRequired);
-        assert_eq!(
-            fingerprint(USER_DOCS_TO_SPECS),
-            crate::rule::CacheDependency::Unavailable
         );
     }
 }

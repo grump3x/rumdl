@@ -1,8 +1,9 @@
 //! MD101 (`link-boundaries`) through the binary on a temporary workspace.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const BOUNDARY: &str = r#"
 [[MD101.boundaries]]
@@ -51,6 +52,37 @@ fn rumdl(cwd: &Path, args: &[&str]) -> Run {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
+}
+
+/// Runs `rumdl check --no-cache <args>` in `cwd` with `input` on stdin.
+fn check_stdin(cwd: &Path, args: &[&str], input: &[u8]) -> Run {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+        .current_dir(cwd)
+        .args([&["check", "--no-cache"], args].concat())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to execute rumdl");
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let output = child.wait_with_output().unwrap();
+    Run {
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// A `--stdin-batch` input: each path and content NUL-terminated.
+fn batch(entries: &[(&str, &str)]) -> Vec<u8> {
+    let mut input = Vec::new();
+    for (path, content) in entries {
+        for part in [path, content] {
+            input.extend_from_slice(part.as_bytes());
+            input.push(0);
+        }
+    }
+    input
 }
 
 /// Writes `files` (path, content) under `root`.
@@ -289,14 +321,42 @@ fn a_per_file_ignored_source_gives_no_warning() {
     );
 }
 
-/// The same bytes inside and outside `source` share one cache entry. Until
-/// MD101 has a dependency fingerprint, a warm run must not reuse it. MD057 is
-/// disabled because its own fingerprint already tells the two files apart.
+/// MD101 alone: MD057 is disabled, so its own fingerprint and index entry
+/// play no part in the cache results below.
+const MD101_ONLY: &str = "[global]\nextend-enable = [\"MD101\"]\ndisable = [\"MD057\"]\n";
+
+/// Runs `rumdl check --verbose docs` in `ws` with the cache in `ws`.
+fn cached_check(ws: &Path) -> Run {
+    rumdl(ws, &["check", "--verbose", "docs"])
+}
+
+/// The cache result of each file in a verbose run, sorted: `hit <path>` or
+/// `miss <path>: <reason>`, with the workspace prefix `ws/` removed.
+fn cache_results(run: &Run, ws: &Path) -> Vec<String> {
+    let prefix = format!("{}/", ws.display());
+    let mut results: Vec<String> = run
+        .stdout
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("Cache hit for ")
+                .map(|rest| format!("hit {rest}"))
+                .or_else(|| line.strip_prefix("Cache miss for ").map(|rest| format!("miss {rest}")))
+        })
+        .map(|line| line.replace(&prefix, ""))
+        .collect();
+    results.sort();
+    results
+}
+
+/// Files with the same bytes and the same flavor share one cache entry. MD101
+/// hashes the source path into the dependency fingerprint, so a warm run never
+/// gives one file the result of the other. Both files are under `docs/`, so
+/// they have the same flavor and only the source path tells them apart.
 #[test]
-fn a_warm_cache_gives_the_cold_result() {
+fn the_same_bytes_inside_and_outside_source_give_different_results_cold_and_warm() {
     let content = "# A\n\n[s](../../specs/s.md)\n";
     let (_temp, ws) = workspace(
-        &format!("[global]\nextend-enable = [\"MD101\"]\ndisable = [\"MD057\"]\n{BOUNDARY}"),
+        &format!("{MD101_ONLY}{BOUNDARY}"),
         &[
             ("specs/s.md", "# Spec\n"),
             ("docs/user/a.md", content),
@@ -308,6 +368,183 @@ fn a_warm_cache_gives_the_cold_result() {
     ];
 
     for run in 1..=3 {
-        assert_eq!(rumdl(&ws, &["check", "docs"]).md101(""), expected, "run {run}");
+        let result = cached_check(&ws);
+        assert_eq!(result.md101(""), expected, "run {run}");
+        assert!(
+            !result.stdout.contains("cross-file dependency state is unavailable"),
+            "run {run} must validate the cache by the fingerprint:\n{}",
+            result.stdout
+        );
     }
+}
+
+#[test]
+fn an_unchanged_workspace_stays_a_cache_hit() {
+    let (_temp, ws) = workspace(
+        &format!("{MD101_ONLY}{BOUNDARY}"),
+        &[
+            ("specs/s.md", "# Spec\n"),
+            ("docs/user/a.md", "# A\n\n[s](../../specs/s.md)\n"),
+            ("docs/user/b.md", "# B\n\n[m](../../specs/missing.md)\n"),
+            ("docs/dev/c.md", "# C\n\n[s](../../specs/s.md)\n"),
+        ],
+    );
+
+    let cold = cached_check(&ws);
+    let warm = cached_check(&ws);
+
+    assert_eq!(
+        cache_results(&warm, &ws),
+        ["hit docs/dev/c.md", "hit docs/user/a.md", "hit docs/user/b.md"]
+    );
+    assert_eq!(warm.md101(""), cold.md101(""));
+    assert_eq!(warm.md101("").len(), 1, "{}", warm.stdout);
+}
+
+#[test]
+fn a_target_that_appears_or_disappears_invalidates_the_cache_entry() {
+    let (_temp, ws) = workspace(
+        &format!("{MD101_ONLY}{BOUNDARY}"),
+        &[("docs/user/a.md", "# A\n\n[s](../../specs/s.md)\n")],
+    );
+    let crossing = [
+        "docs/user/a.md:3:5: [MD101] Link to 'specs/s.md' crosses boundary 'specs/**': user docs must not reference specs",
+    ];
+    let changed = ["miss docs/user/a.md: cross-file dependency state changed"];
+
+    assert!(cached_check(&ws).md101("").is_empty(), "control: the target is missing");
+
+    write(&ws, &[("specs/s.md", "# Spec\n")]);
+    let appeared = cached_check(&ws);
+    assert_eq!(appeared.md101(""), crossing);
+    assert_eq!(cache_results(&appeared, &ws), changed);
+
+    fs::remove_file(ws.join("specs/s.md")).unwrap();
+    let disappeared = cached_check(&ws);
+    assert!(disappeared.md101("").is_empty(), "{}", disappeared.stdout);
+    assert_eq!(cache_results(&disappeared, &ws), changed);
+}
+
+/// MD057 selects `specs/s` when it exists, else `specs/s.md`. Only
+/// `specs/s.md` is denied.
+#[test]
+fn a_target_that_changes_the_selected_file_invalidates_the_cache_entry() {
+    let (_temp, ws) = workspace(
+        &format!("{MD101_ONLY}[[MD101.boundaries]]\nsource = [\"docs/**\"]\ndeny = [\"specs/s.md\"]\n"),
+        &[("specs/s.md", "# Spec\n"), ("docs/a.md", "# A\n\n[s](../specs/s)\n")],
+    );
+    let crossing = ["docs/a.md:3:5: [MD101] Link to 'specs/s.md' crosses boundary 'specs/s.md'"];
+
+    assert_eq!(
+        cached_check(&ws).md101(""),
+        crossing,
+        "control: the link selects specs/s.md"
+    );
+
+    write(&ws, &[("specs/s", "plain file\n")]);
+    let selects_other = cached_check(&ws);
+    assert!(selects_other.md101("").is_empty(), "{}", selects_other.stdout);
+    assert_eq!(
+        cache_results(&selects_other, &ws),
+        ["miss docs/a.md: cross-file dependency state changed"]
+    );
+
+    fs::remove_file(ws.join("specs/s")).unwrap();
+    assert_eq!(cached_check(&ws).md101(""), crossing);
+}
+
+#[test]
+fn stdin_without_a_filename_gives_one_not_evaluated_warning_for_a_document_with_local_links() {
+    let (_temp, ws) = workspace(&format!("{ENABLE}{BOUNDARY}"), &[("specs/s.md", "# Spec\n")]);
+
+    let with_links = check_stdin(&ws, &["--stdin"], b"# A\n\n[s](specs/s.md) [t](other.md)\n");
+    assert_eq!(
+        with_links.md101(""),
+        [
+            "<stdin>:1:1: [MD101] Link boundaries were not evaluated: the document has no file path, so no project config applies to it. Give the path with --stdin-filename, or save the document in its project"
+        ],
+        "{}",
+        with_links.stderr
+    );
+    assert_eq!(with_links.code, Some(1));
+
+    let without_links = check_stdin(&ws, &["--stdin"], b"# A\n\n[e](https://example.com/s.md)\n");
+    assert!(without_links.md101("").is_empty(), "{}", without_links.stdout);
+    assert_eq!(
+        without_links.code,
+        Some(0),
+        "{}{}",
+        without_links.stdout,
+        without_links.stderr
+    );
+}
+
+#[test]
+fn stdin_with_a_filename_reports_a_crossing_from_the_workspace_and_from_its_parent() {
+    // The saved copy has no link: the piped text is what is checked.
+    let (_temp, ws) = workspace(
+        &format!("{ENABLE}{BOUNDARY}"),
+        &[("specs/s.md", "# Spec\n"), ("docs/user/a.md", "# Saved\n")],
+    );
+    let input = b"# A\n\n[s](../../specs/s.md)\n";
+    let expected = |name: &str| {
+        vec![format!(
+            "{name}:3:5: [MD101] Link to 'specs/s.md' crosses boundary 'specs/**': user docs must not reference specs"
+        )]
+    };
+
+    let from_workspace = check_stdin(&ws, &["--stdin", "--stdin-filename", "docs/user/a.md"], input);
+    let from_parent = check_stdin(
+        ws.parent().unwrap(),
+        &["--stdin", "--stdin-filename", "ws/docs/user/a.md"],
+        input,
+    );
+
+    assert_eq!(
+        from_workspace.md101(""),
+        expected("docs/user/a.md"),
+        "{}",
+        from_workspace.stderr
+    );
+    assert_eq!(
+        from_parent.md101(""),
+        expected("ws/docs/user/a.md"),
+        "{}",
+        from_parent.stderr
+    );
+}
+
+/// A target that exists only in the closed-world batch has no canonical path.
+/// It is matched by its supplied path, made absolute against the working
+/// directory and relative to the project root.
+#[test]
+fn a_closed_world_batch_checks_a_supplied_only_target_by_its_workspace_path() {
+    let (_temp, ws) = workspace(&format!("{ENABLE}{BOUNDARY}"), &[]);
+    let source = ("docs/user/a.md", "# A\n\n[s](../../specs/batch.md)\n");
+    let args = ["--stdin-batch", "--stdin-batch-closed-world"];
+
+    let with_target = check_stdin(&ws, &args, &batch(&[source, ("specs/batch.md", "# Batch\n")]));
+    assert_eq!(
+        with_target.md101(""),
+        [
+            "docs/user/a.md:3:5: [MD101] Link to 'specs/batch.md' crosses boundary 'specs/**': user docs must not reference specs"
+        ],
+        "{}{}",
+        with_target.stdout,
+        with_target.stderr
+    );
+    assert!(
+        !ws.join("specs/batch.md").exists(),
+        "control: the target is not on disk"
+    );
+
+    let without_target = check_stdin(&ws, &args, &batch(&[source]));
+    assert!(without_target.md101("").is_empty(), "{}", without_target.stdout);
+    assert!(
+        without_target
+            .stdout
+            .contains("[MD057] Relative link '../../specs/batch.md' target not in the supplied document set"),
+        "{}",
+        without_target.stdout
+    );
 }
