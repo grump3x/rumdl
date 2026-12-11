@@ -909,21 +909,6 @@ impl WorkspaceIndex {
             .map_or_default(|set| set.iter().cloned().collect())
     }
 
-    /// The files whose entries hold a local link target that MD057 or MD101
-    /// resolves on disk.
-    ///
-    /// The reverse dependencies do not name every such target. A link without
-    /// an extension and a link found through a search path resolve to a file
-    /// that the link does not name. When a Markdown file appears or
-    /// disappears, these files are the ones whose answers can change.
-    pub fn files_with_link_targets(&self) -> Vec<PathBuf> {
-        self.files
-            .iter()
-            .filter(|(_, index)| !index.md057_link_targets.is_empty())
-            .map(|(path, _)| path.clone())
-            .collect()
-    }
-
     /// Check if a file needs re-indexing based on its content hash
     ///
     /// Returns `true` if the file is not in the index or has a different hash.

@@ -480,42 +480,18 @@ async fn test_dependent_document_is_relinted_when_its_target_changes() {
 /// re-lint the open document that links to it.
 #[tokio::test]
 async fn test_a_boundary_warning_follows_its_target_appearing_and_disappearing() {
-    assert_boundary_warning_follows_its_target("../specs/s.md", "").await;
-}
-
-/// The index records no reverse dependency for a link without an extension,
-/// because the link does not name the Markdown file that MD057 selects.
-#[tokio::test]
-async fn test_a_boundary_warning_follows_the_target_of_a_link_without_an_extension() {
-    assert_boundary_warning_follows_its_target("../specs/s", "").await;
-}
-
-/// The index resolves a link against the directory of the document only. It
-/// does not know the target that MD057 finds through a search path.
-#[tokio::test]
-async fn test_a_boundary_warning_follows_a_target_in_a_search_path() {
-    assert_boundary_warning_follows_its_target("s.md", "\n[MD057]\nsearch-paths = [\"{root}/specs\"]\n").await;
-}
-
-/// Open `docs/a.md` with a link to `link`, then create and delete
-/// `specs/s.md`. The MD101 warning must come and go with the file, with no
-/// edit of the document. `{root}` in `extra_config` is the workspace root.
-async fn assert_boundary_warning_follows_its_target(link: &str, extra_config: &str) {
     let temp = tempfile::tempdir().unwrap();
     let root = crate::lsp::resolve_workspace_root(temp.path());
     for dir in [".git", "docs", "specs"] {
         std::fs::create_dir_all(root.join(dir)).unwrap();
     }
-    let text = format!("# A\n\nSee [spec]({link}).\n");
+    let text = "# A\n\nSee [spec](../specs/s.md).\n";
     std::fs::write(
         root.join(".rumdl.toml"),
-        format!(
-            "[global]\nenable = [\"MD101\"]\n\n[[MD101.boundaries]]\nsource = [\"docs/**\"]\ndeny = [\"specs/**\"]\n{}",
-            extra_config.replace("{root}", &root.display().to_string())
-        ),
+        "[global]\nenable = [\"MD101\"]\n\n[[MD101.boundaries]]\nsource = [\"docs/**\"]\ndeny = [\"specs/**\"]\n",
     )
     .unwrap();
-    std::fs::write(root.join("docs/a.md"), &text).unwrap();
+    std::fs::write(root.join("docs/a.md"), text).unwrap();
     let (a, target) = (root.join("docs/a.md"), root.join("specs/s.md"));
     let crossing = "Link to 'specs/s.md' crosses boundary 'specs/**'";
     let watched = |kind: i32| json!({"changes": [{"uri": Url::from_file_path(&target).unwrap(), "type": kind}]});
@@ -525,7 +501,7 @@ async fn assert_boundary_warning_follows_its_target(link: &str, extra_config: &s
     client.notify("initialized", json!({})).await;
     client.wait_for_index_ready().await;
 
-    client.did_open(&a, &text).await;
+    client.did_open(&a, text).await;
     let first = client.wait_for_publishes(&a, 1).await;
     assert!(
         !first[0].iter().any(|d| d.contains(crossing)),
