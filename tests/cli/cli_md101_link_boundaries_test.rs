@@ -367,6 +367,48 @@ fn reports_a_config_error_in_every_checked_file_and_applies_the_other_boundaries
     assert_eq!(run.code, Some(1));
 }
 
+/// A config reached through `extends` is a file that the project only points
+/// at, so its text stays out of the diagnostics. The same boundaries give the
+/// same findings, with the deny pattern, the reason and the invalid glob
+/// withheld.
+#[test]
+fn boundaries_through_extends_give_the_same_findings_without_their_text() {
+    let shared = format!(
+        "{ENABLE}{BOUNDARY}\n[[MD101.boundaries]]\nsource = [\"docs/[secret-glob\"]\ndeny = [\"internal/**\"]\n"
+    );
+    let (_temp, ws) = workspace(
+        "extends = \"shared/md101.toml\"\n",
+        &[
+            ("shared/md101.toml", &shared),
+            ("specs/s.md", "# Spec\n"),
+            ("docs/user/a.md", "# A\n\n[s](../../specs/s.md)\n"),
+        ],
+    );
+
+    let directly = check(&ws, &["--config", "shared/md101.toml", "docs"]);
+    let through_extends = check(&ws, &["docs"]);
+
+    assert_eq!(
+        directly.md101(""),
+        [
+            "docs/user/a.md:1:1: [MD101] [config error] boundary 2 is not applied: invalid glob 'docs/[secret-glob': error parsing glob 'docs/[secret-glob': invalid range; 't' > 'g'",
+            "docs/user/a.md:3:5: [MD101] Link to 'specs/s.md' crosses boundary 'specs/**': user docs must not reference specs",
+        ],
+        "{}",
+        directly.stderr
+    );
+    assert_eq!(
+        through_extends.md101(""),
+        [
+            "docs/user/a.md:1:1: [MD101] [config error] boundary 2 is not applied: invalid glob <withheld>",
+            "docs/user/a.md:3:5: [MD101] Link to 'specs/s.md' crosses boundary <withheld>",
+        ],
+        "{}",
+        through_extends.stderr
+    );
+    assert_eq!(through_extends.code, directly.code);
+}
+
 #[test]
 fn an_unknown_key_in_a_boundary_gives_a_config_warning_and_the_boundary_applies() {
     let config =
