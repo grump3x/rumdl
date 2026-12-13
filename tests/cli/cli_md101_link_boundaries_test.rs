@@ -951,6 +951,30 @@ fn a_closed_world_batch_matches_supplied_targets_through_a_symlinked_ancestor_of
     }
 }
 
+/// Boundaries that the document supplies through `configure-file` are the
+/// document's own text, so the rule shows them also when `extends` supplies
+/// the configured MD101 settings.
+#[test]
+fn inline_boundaries_show_their_text_when_the_configured_ones_come_through_extends() {
+    let shared = format!("{ENABLE}[[MD101.boundaries]]\nsource = [\"docs/**\"]\ndeny = [\"other/**\"]\n");
+    let doc = "<!-- rumdl-configure-file { \"MD101\": { \"boundaries\": [ { \"source\": [\"docs/**\"], \"deny\": [\"specs/**\"], \"reason\": \"inline reason\" } ] } } -->\n\n# A\n\n[f](../specs/b.md)\n";
+    let (_temp, ws) = workspace(
+        "extends = \"shared/md101.toml\"\n",
+        &[
+            ("shared/md101.toml", &shared),
+            ("specs/b.md", "# B\n"),
+            ("docs/a.md", doc),
+        ],
+    );
+    let expected = ["docs/a.md:5:5: [MD101] Link to 'specs/b.md' crosses boundary 'specs/**': inline reason"];
+
+    let through_extends = check(&ws, &["docs"]);
+    let directly = check(&ws, &[&DIRECT_CONFIG[..], &["docs"]].concat());
+
+    assert_eq!(through_extends.md101(""), expected, "{}", through_extends.stdout);
+    assert_eq!(directly.md101(""), expected, "{}", directly.stdout);
+}
+
 /// Markdown linted inside another file is not a document for MD101, as for
 /// MD057: no boundary warning and no not-evaluated warning.
 #[test]
