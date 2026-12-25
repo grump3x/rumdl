@@ -2,6 +2,7 @@
 //!
 //! Validates that TOC sections match the actual document headings.
 
+use crate::inline_config::{DisableScope, collect_disable_sites};
 use crate::lint_context::LintContext;
 use crate::lint_context::document_parser::blocks::BlockKind;
 use crate::lint_context::types::{HeadingContainer, HtmlTag};
@@ -755,6 +756,24 @@ impl MD073TocValidation {
         }
     }
 
+    /// The 1-indexed line above which the TOC goes: the outermost container of the first
+    /// listed heading, or a next-line directive directly above it
+    fn insertion_line(&self, ctx: &LintContext, heading_line: usize, title_line: usize) -> usize {
+        let sites = collect_disable_sites(ctx.content, &ctx.code_blocks, &ctx.directive_spans());
+        let mut line = Self::top_level_line(ctx, heading_line);
+        // The warning stays on a line where a directive disables this rule.
+        while !ctx.is_rule_disabled(self.name(), line) {
+            let directive = sites
+                .iter()
+                .find(|site| site.kind == "disable-next-line" && site.scope == DisableScope::Line(line));
+            match directive.map(|site| Self::top_level_line(ctx, site.line)) {
+                Some(above) if above > title_line => line = above,
+                _ => break,
+            }
+        }
+        line
+    }
+
     /// Where the outermost Markdown block that holds the text of `line` starts
     fn parser_block_start(ctx: &LintContext, line: usize) -> Option<usize> {
         let info = &ctx.lines[line - 1];
@@ -824,8 +843,9 @@ impl MD073TocValidation {
     /// The warning for a document that needs a TOC and has no TOC markers. Its fix inserts
     /// the markers and the TOC. `None` when no heading would be listed.
     fn missing_toc_warning(&self, ctx: &LintContext) -> Option<LintWarning> {
-        let entries = self.build_expected_toc(ctx, Self::title_line(ctx).unwrap_or(0));
-        let line = Self::top_level_line(ctx, entries.first()?.heading_line);
+        let title_line = Self::title_line(ctx).unwrap_or(0);
+        let entries = self.build_expected_toc(ctx, title_line);
+        let line = self.insertion_line(ctx, entries.first()?.heading_line, title_line);
         let blank_above = if line == 1 || ctx.lines[line - 2].is_blank {
             ""
         } else {
@@ -3506,6 +3526,44 @@ Content.
                         &format!("<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n{container}")
                     ),
                     "{flavor:?}: {container:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_toc_goes_above_a_next_line_directive() {
+            let toc = "<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n";
+            for (start, expected_line) in [
+                ("# Title\n\n<!-- rumdl-disable-next-line MD026 -->\n## Usage\n\n", 3),
+                ("# Title\n\n<!-- rumdl-disable-next-line\nMD026 -->\n## Usage\n\n", 3),
+                (
+                    "# Title\n\n<!-- markdownlint-disable-next-line MD033 -->\n<div>\n\n## Usage\n\n</div>\n\n",
+                    3,
+                ),
+                // These comments do not act on the line below them.
+                ("# Title\n\n<!-- note -->\n## Usage\n\n", 4),
+                ("# Title\n\n<!-- rumdl-disable-next-line MD026 -->\n\n## Usage\n\n", 5),
+            ] {
+                let content = padded_to(40, start);
+                let (line, inserted) = inserted_toc(&rule_requiring_toc_over(20), &content);
+                assert_eq!((line, inserted.trim_start()), (expected_line, toc), "{start:?}");
+            }
+        }
+
+        #[test]
+        fn a_next_line_directive_on_the_title_line_keeps_the_title_above_the_toc() {
+            let content = padded_to(40, "# Title <!-- rumdl-disable-next-line MD026 -->\n## Usage\n\n");
+            assert_eq!(inserted_toc(&rule_requiring_toc_over(20), &content).0, 2);
+        }
+
+        #[test]
+        fn a_next_line_directive_can_accept_a_missing_toc() {
+            for directive in ["<!-- rumdl-disable-next-line MD073 -->", "<!-- prettier-ignore -->"] {
+                let content = padded_to(40, &format!("# Title\n\n{directive}\n## Usage\n\n"));
+                assert_eq!(
+                    rule_requiring_toc_over(20).fix(&create_ctx(&content)).unwrap(),
+                    content,
+                    "{directive}"
                 );
             }
         }
