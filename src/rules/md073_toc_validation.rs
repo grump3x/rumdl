@@ -378,6 +378,14 @@ impl MD073TocValidation {
         usize::try_from(limit).unwrap_or(0)
     }
 
+    /// Return a clone with `required-over-lines` disabled, for a fragment of a file.
+    pub fn without_line_limit(&self) -> Self {
+        Self {
+            required_over_lines: 0,
+            ..self.clone()
+        }
+    }
+
     /// Returns the effective TOC indent and the rule supplying it.
     pub fn effective_indent(config: &crate::config::Config) -> (i64, Option<&'static str>) {
         for name in ["MD073", "MD007"] {
@@ -733,8 +741,7 @@ impl MD073TocValidation {
 
     /// The 1-indexed first line of the outermost container that holds `line`, or `line`
     /// itself at the top level
-    fn top_level_line(ctx: &LintContext, line: usize) -> usize {
-        let mut line = line;
+    fn top_level_line(ctx: &LintContext, mut line: usize) -> usize {
         // A container of one kind can sit in a container of another kind.
         loop {
             let info = &ctx.lines[line - 1];
