@@ -3243,6 +3243,22 @@ Content.
             );
         }
 
+        #[test]
+        fn the_inserted_toc_uses_the_configured_indent() {
+            let rule = MD073TocValidation {
+                indent: 4,
+                ..rule_requiring_toc_over(20)
+            };
+            let content = padded_to(40, "# Title\n\n## Usage\n\n### Setup\n\n");
+            assert_eq!(
+                inserted_toc(&rule, &content),
+                (
+                    3,
+                    "<!-- toc -->\n- [Usage](#usage)\n    - [Setup](#setup)\n<!-- tocstop -->\n\n".to_string()
+                )
+            );
+        }
+
         /// The document line on which the missing TOC is reported, with the text that the
         /// fix inserts there. The rest of the document must not change.
         fn inserted_toc(rule: &MD073TocValidation, content: &str) -> (usize, String) {
