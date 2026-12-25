@@ -2,6 +2,7 @@
 //!
 //! Validates that TOC sections match the actual document headings.
 
+use crate::config::MarkdownFlavor;
 use crate::inline_config::{DisableScope, collect_disable_sites};
 use crate::lint_context::LintContext;
 use crate::lint_context::document_parser::blocks::BlockKind;
@@ -255,14 +256,15 @@ fn strip_links_and_images(text: &str) -> String {
 /// MD073: Table of Contents Validation
 ///
 /// This rule validates that TOC sections match the actual document headings.
-/// It detects TOC regions via markers (`<!-- toc -->...<!-- tocstop -->`).
-///
-/// To opt into TOC validation, add markers to your document:
+/// It detects TOC regions via markers (`<!-- toc -->...<!-- tocstop -->`):
 /// ```markdown
 /// <!-- toc -->
 /// - [Section](#section)
 /// <!-- tocstop -->
 /// ```
+///
+/// With `required-over-lines = N`, a file with more than N lines also needs a TOC that
+/// ends by line N. The default is 0, which requires no TOC.
 ///
 /// ## Configuration
 ///
@@ -848,8 +850,12 @@ impl MD073TocValidation {
     }
 
     /// The warning for a document that needs a TOC and has no TOC markers. Its fix inserts
-    /// the markers and the TOC. `None` when no heading would be listed.
+    /// the markers and the TOC. `None` when no heading would be listed, and in MDX, which
+    /// does not permit the HTML comments that the markers are.
     fn missing_toc_warning(&self, ctx: &LintContext) -> Option<LintWarning> {
+        if ctx.flavor == MarkdownFlavor::MDX {
+            return None;
+        }
         let title_line = Self::title_line(ctx).unwrap_or(0);
         let entries = self.build_expected_toc(ctx, title_line);
         let line = self.insertion_line(ctx, entries.first()?.heading_line, title_line);
@@ -927,12 +933,19 @@ impl Rule for MD073TocValidation {
         let Some(region) = self.detect_toc_region(ctx) else {
             if self.requires_toc(ctx) {
                 match Self::find_start_marker_line(ctx) {
-                    Some(line) => warnings.push(self.line_warning(
-                        ctx,
-                        line,
-                        format!("TOC start marker at line {line} has no `<!-- tocstop -->`"),
-                        None,
-                    )),
+                    Some(line) => {
+                        // With no TOC region, a stop marker found here is on the start marker line.
+                        let place = match Self::find_marker_line(ctx, &TOC_STOP_MARKER, line) {
+                            Some(_) => " on a line below it",
+                            None => "",
+                        };
+                        warnings.push(self.line_warning(
+                            ctx,
+                            line,
+                            format!("TOC start marker at line {line} has no `<!-- tocstop -->`{place}"),
+                            None,
+                        ));
+                    }
                     None => warnings.extend(self.missing_toc_warning(ctx)),
                 }
             }
@@ -1149,7 +1162,6 @@ required-over-lines = 0
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::MarkdownFlavor;
     use regex::Regex;
     use std::sync::LazyLock;
 
@@ -3242,6 +3254,12 @@ Content.
         }
     }
 
+    #[test]
+    fn test_fix_capability() {
+        let rule = create_enabled_rule();
+        assert_eq!(rule.fix_capability(), FixCapability::ConditionallyFixable);
+    }
+
     mod required_over_lines {
         use super::*;
 
@@ -3328,6 +3346,22 @@ Content.
                 content.replace(
                     "\n## Usage\n",
                     "\n<!-- toc -->\n- [Usage](#usage)\n  - [Setup](#setup)\n- [License](#license)\n<!-- tocstop -->\n\n## Usage\n"
+                )
+            );
+        }
+
+        #[test]
+        fn the_inserted_toc_uses_the_configured_indent() {
+            let rule = MD073TocValidation {
+                indent: 4,
+                ..rule_requiring_toc_over(20)
+            };
+            let content = padded_to(40, "# Title\n\n## Usage\n\n### Setup\n\n");
+            assert_eq!(
+                inserted_toc(&rule, &content),
+                (
+                    3,
+                    "<!-- toc -->\n- [Usage](#usage)\n    - [Setup](#setup)\n<!-- tocstop -->\n\n".to_string()
                 )
             );
         }
@@ -3470,6 +3504,23 @@ Content.
         }
 
         #[test]
+        fn a_missing_toc_in_an_mdx_file_is_not_reported() {
+            let content = padded_to(40, "# Title\n\n## Usage\n\n");
+            let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
+            let rule = rule_requiring_toc_over(20);
+            assert!(rule.check(&ctx).unwrap().is_empty());
+            assert_eq!(rule.fix(&ctx).unwrap(), content);
+        }
+
+        #[test]
+        fn the_markers_in_an_mdx_file_are_still_checked() {
+            let content = document_with_stop_marker_on_line_25();
+            let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
+            let warnings = rule_requiring_toc_over(20).check(&ctx).unwrap();
+            assert_eq!(warnings.iter().map(|warning| warning.line).collect::<Vec<_>>(), [25]);
+        }
+
+        #[test]
         fn the_toc_goes_above_the_outermost_html_element_of_the_first_heading() {
             let toc = "<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n";
             for (start, expected_line) in [
@@ -3582,6 +3633,20 @@ Content.
             assert_eq!(
                 reported(&rule, &content),
                 [(5, "TOC start marker at line 5 has no `<!-- tocstop -->`".to_string())]
+            );
+            assert_eq!(rule.fix(&create_ctx(&content)).unwrap(), content);
+        }
+
+        #[test]
+        fn a_stop_marker_on_the_line_of_the_start_marker_is_reported_and_not_fixed() {
+            let content = padded_to(40, "# Title\n\n<!-- toc --><!-- tocstop -->\n\n## Usage\n\n");
+            let rule = rule_requiring_toc_over(20);
+            assert_eq!(
+                reported(&rule, &content),
+                [(
+                    3,
+                    "TOC start marker at line 3 has no `<!-- tocstop -->` on a line below it".to_string()
+                )]
             );
             assert_eq!(rule.fix(&create_ctx(&content)).unwrap(), content);
         }
