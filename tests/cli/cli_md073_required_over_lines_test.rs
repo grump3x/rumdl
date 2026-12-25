@@ -136,6 +136,27 @@ fn the_inserted_toc_is_clean_and_stable() {
     assert_eq!(read(), fixed);
 }
 
+#[test]
+fn the_inserted_toc_does_not_take_a_heading_from_its_next_line_directive() {
+    let content = format!(
+        "# Title\n\nText.\n\n<!-- rumdl-disable-next-line MD026 -->\n## What is it!\n\n{}",
+        "Text.\n".repeat(33)
+    );
+    assert_eq!(content.lines().count(), 40);
+    let dir = workspace("[MD073]\nenabled = true\nrequired-over-lines = 20\n", &content);
+
+    let (code, output) = check_in(&dir, &["--fix"]);
+
+    assert_eq!(code, Some(0), "{output}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("reference.md")).unwrap(),
+        content.replace(
+            "<!-- rumdl",
+            "<!-- toc -->\n- [What is it!](#what-is-it)\n<!-- tocstop -->\n\n<!-- rumdl"
+        )
+    );
+}
+
 fn document_with_example(example: &str) -> String {
     format!("# Title\n\n<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n## Usage\n\n```markdown\n{example}```\n")
 }

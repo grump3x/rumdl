@@ -2,11 +2,14 @@
 //!
 //! Validates that TOC sections match the actual document headings.
 
+use crate::inline_config::{DisableScope, collect_disable_sites};
 use crate::lint_context::LintContext;
-use crate::lint_context::types::{HeadingContainer, LineInfo};
+use crate::lint_context::document_parser::blocks::BlockKind;
+use crate::lint_context::types::{HeadingContainer, HtmlTag};
 use crate::rule::{Fix, FixCapability, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::utils::anchor_styles::AnchorStyle;
 use crate::utils::header_id_utils::{extract_html_anchor_ids, is_backslash_escaped};
+use crate::utils::html_elements::is_void_element;
 use percent_encoding::percent_decode_str;
 use regex::Regex;
 use std::borrow::Cow;
@@ -736,30 +739,120 @@ impl MD073TocValidation {
         is_title.then_some(first.line_num)
     }
 
-    /// The 1-indexed first line of the outermost container that holds the heading on
-    /// `heading_line`, or `heading_line` for a heading at the top level
-    fn top_level_line(ctx: &LintContext, heading_line: usize) -> usize {
-        let heading = &ctx.lines[heading_line - 1];
-        let offset = heading.byte_offset + heading.indent;
-        // Blocks come in source order, so the first one around the heading is the outermost.
-        let mut line = ctx
-            .parser_blocks()
-            .events
-            .iter()
-            .find(|(_, range)| range.contains(&offset))
-            .map_or(heading_line, |(_, range)| ctx.offset_to_line_col(range.start).0);
-        // The parser does not know the containers of a flavor, but their lines are marked.
-        while line > 1 && ctx.lines[line - 2..line].iter().all(LineInfo::in_flavor_container) {
-            line -= 1;
+    /// The 1-indexed first line of the outermost container that holds `line`, or `line`
+    /// itself at the top level
+    fn top_level_line(ctx: &LintContext, mut line: usize) -> usize {
+        // A container of one kind can sit in a container of another kind.
+        loop {
+            let info = &ctx.lines[line - 1];
+            let offset = info.byte_offset + info.indent;
+            let start = [
+                Self::parser_block_start(ctx, line),
+                Self::html_element_start(ctx, offset),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|start| ctx.offset_to_line_col(start).0)
+            .chain(Self::fenced_container_line(ctx, line))
+            .chain(Self::indented_container_line(ctx, line))
+            .min();
+            match start {
+                Some(start) if start < line => line = start,
+                _ => return line,
+            }
+        }
+    }
+
+    /// The 1-indexed line above which the TOC goes: the outermost container of the first
+    /// listed heading, or a next-line directive directly above it
+    fn insertion_line(&self, ctx: &LintContext, heading_line: usize, title_line: usize) -> usize {
+        let sites = collect_disable_sites(ctx.content, &ctx.code_blocks, &ctx.directive_spans());
+        let mut line = Self::top_level_line(ctx, heading_line);
+        // The warning stays on a line where a directive disables this rule.
+        while !ctx.is_rule_disabled(self.name(), line) {
+            let directive = sites
+                .iter()
+                .find(|site| site.kind == "disable-next-line" && site.scope == DisableScope::Line(line));
+            match directive.map(|site| Self::top_level_line(ctx, site.line)) {
+                Some(above) if above > title_line => line = above,
+                _ => break,
+            }
         }
         line
+    }
+
+    /// Where the outermost Markdown block that holds the text of `line` starts
+    fn parser_block_start(ctx: &LintContext, line: usize) -> Option<usize> {
+        let info = &ctx.lines[line - 1];
+        let offset = info.byte_offset + info.indent;
+        // The parser does not know the containers of a flavor. It can read their lines as a
+        // paragraph, code or a definition, together with the text above the container.
+        let is_misread = |kind| kind == BlockKind::BlockStart && info.in_flavor_container();
+        // Blocks come in source order, so the first one around the offset is the outermost.
+        let events = &ctx.parser_blocks().events;
+        let (_, range) = events
+            .iter()
+            .find(|(kind, range)| range.contains(&offset) && !is_misread(*kind))?;
+        Some(range.start)
+    }
+
+    /// Where the outermost HTML element around `offset` starts. An element with no closing
+    /// tag holds nothing: the tag is often a placeholder in the text, such as `<name>`.
+    fn html_element_start(ctx: &LintContext, offset: usize) -> Option<usize> {
+        let tags = ctx.html_tags();
+        let mut open: Vec<&HtmlTag> = Vec::new();
+        let mut outermost = None;
+        for tag in tags.iter() {
+            if ctx.is_in_html_comment(tag.byte_offset) || ctx.is_byte_offset_in_code_span(tag.byte_offset) {
+                continue;
+            }
+            if tag.is_closing {
+                let Some(index) = open.iter().rposition(|opener| opener.tag_name == tag.tag_name) else {
+                    continue;
+                };
+                let start = open[index].byte_offset;
+                open.truncate(index);
+                // Outer elements close later, so the last match is the outermost.
+                if start < offset && offset < tag.byte_offset {
+                    outermost = Some(start);
+                }
+            } else if !tag.is_self_closing && !is_void_element(&tag.tag_name) {
+                open.push(tag);
+            }
+        }
+        outermost
+    }
+
+    /// The opening line of the outermost fenced container of a flavor that holds `line`: a
+    /// Pandoc div, a MyST directive or a PyMdown block
+    fn fenced_container_line(ctx: &LintContext, line: usize) -> Option<usize> {
+        // Text between two containers is in neither of them, also a blank line.
+        (1..=line)
+            .rev()
+            .take_while(|number| {
+                let info = &ctx.lines[number - 1];
+                info.in_pandoc_div || info.in_myst_directive || info.in_pymdown_block
+            })
+            .last()
+    }
+
+    /// The opening line of the outermost MkDocs admonition or content tab that holds `line`
+    fn indented_container_line(ctx: &LintContext, line: usize) -> Option<usize> {
+        // The body is indented by 4 columns or more, so a marker below that is outermost.
+        (1..=line)
+            .rev()
+            .map(|number| (number, &ctx.lines[number - 1]))
+            .take_while(|(_, info)| info.in_admonition || info.in_content_tab)
+            .find(|(_, info)| info.is_container_marker && info.visual_indent < 4)
+            .map(|(number, _)| number)
     }
 
     /// The warning for a document that needs a TOC and has no TOC markers. Its fix inserts
     /// the markers and the TOC. `None` when no heading would be listed.
     fn missing_toc_warning(&self, ctx: &LintContext) -> Option<LintWarning> {
-        let entries = self.build_expected_toc(ctx, Self::title_line(ctx).unwrap_or(0));
-        let line = Self::top_level_line(ctx, entries.first()?.heading_line);
+        let title_line = Self::title_line(ctx).unwrap_or(0);
+        let entries = self.build_expected_toc(ctx, title_line);
+        let line = self.insertion_line(ctx, entries.first()?.heading_line, title_line);
         let blank_above = if line == 1 || ctx.lines[line - 2].is_blank {
             ""
         } else {
@@ -3372,6 +3465,112 @@ Content.
                         &format!("<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n{container}")
                     ),
                     "{flavor:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_toc_goes_above_the_outermost_html_element_of_the_first_heading() {
+            let toc = "<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n";
+            for (start, expected_line) in [
+                (
+                    "# Title\n\n<details>\n<summary>More</summary>\n\n## Usage\n\n</details>\n\n",
+                    3,
+                ),
+                ("# Title\n\n<div>\n<div>\n\n## Usage\n\n</div>\n</div>\n\n", 3),
+                ("# Title\n\n<div>\n\n> ## Usage\n\n</div>\n\n", 3),
+                ("# Title\n\n<details>\n\nText.\n\n</details>\n\n## Usage\n\n", 9),
+                // A tag with no closing tag, and tags that are not markup, hold nothing.
+                ("# Title\n\n<p>Text.\n\n## Usage\n\n", 5),
+                ("# Title\n\n`<div>`\n\n## Usage\n\n`</div>`\n\n", 5),
+                ("# Title\n\n<!-- <div> -->\n\n## Usage\n\n<!-- </div> -->\n\n", 5),
+            ] {
+                assert_eq!(
+                    inserted_toc(&rule_requiring_toc_over(20), &padded_to(40, start)),
+                    (expected_line, toc.to_string()),
+                    "{start:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_toc_goes_below_a_flavor_container_that_does_not_hold_the_first_heading() {
+            for (flavor, other, container) in [
+                (
+                    MarkdownFlavor::MkDocs,
+                    "!!! note\n\n    Text.\n\n",
+                    "!!! tip\n\n    ## Usage\n\n",
+                ),
+                (
+                    MarkdownFlavor::MkDocs,
+                    "!!! note\n\n    Text.\n\n",
+                    "!!! tip\n\n    Text.\n\n    !!! note\n\n        ## Usage\n\n",
+                ),
+                (
+                    MarkdownFlavor::MkDocs,
+                    "/// note\nText.\n///\n\n",
+                    "/// tip\n\n## Usage\n\n///\n\n",
+                ),
+                (
+                    MarkdownFlavor::Quarto,
+                    "::: {.note}\nText.\n:::\n\n",
+                    ":::: {.tip}\n\n::: {.a}\nText.\n:::\n::: {.b}\n\n## Usage\n\n:::\n::::\n\n",
+                ),
+                (MarkdownFlavor::Quarto, "Text.\n\n", "::: {.tip}\n\n## Usage\n\n:::\n\n"),
+                (
+                    MarkdownFlavor::MyST,
+                    ":::{note}\nText.\n:::\n\n",
+                    ":::{tip}\n\n## Usage\n\n:::\n\n",
+                ),
+            ] {
+                let content = padded_to(40, &format!("# Title\n\n{other}{container}"));
+                let ctx = LintContext::new(&content, flavor, None);
+                let fixed = rule_requiring_toc_over(20).fix(&ctx).unwrap();
+                assert_eq!(
+                    fixed,
+                    content.replace(
+                        container,
+                        &format!("<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n{container}")
+                    ),
+                    "{flavor:?}: {container:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_toc_goes_above_a_next_line_directive() {
+            let toc = "<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n";
+            for (start, expected_line) in [
+                ("# Title\n\n<!-- rumdl-disable-next-line MD026 -->\n## Usage\n\n", 3),
+                ("# Title\n\n<!-- rumdl-disable-next-line\nMD026 -->\n## Usage\n\n", 3),
+                (
+                    "# Title\n\n<!-- markdownlint-disable-next-line MD033 -->\n<div>\n\n## Usage\n\n</div>\n\n",
+                    3,
+                ),
+                // These comments do not act on the line below them.
+                ("# Title\n\n<!-- note -->\n## Usage\n\n", 4),
+                ("# Title\n\n<!-- rumdl-disable-next-line MD026 -->\n\n## Usage\n\n", 5),
+            ] {
+                let content = padded_to(40, start);
+                let (line, inserted) = inserted_toc(&rule_requiring_toc_over(20), &content);
+                assert_eq!((line, inserted.trim_start()), (expected_line, toc), "{start:?}");
+            }
+        }
+
+        #[test]
+        fn a_next_line_directive_on_the_title_line_keeps_the_title_above_the_toc() {
+            let content = padded_to(40, "# Title <!-- rumdl-disable-next-line MD026 -->\n## Usage\n\n");
+            assert_eq!(inserted_toc(&rule_requiring_toc_over(20), &content).0, 2);
+        }
+
+        #[test]
+        fn a_next_line_directive_can_accept_a_missing_toc() {
+            for directive in ["<!-- rumdl-disable-next-line MD073 -->", "<!-- prettier-ignore -->"] {
+                let content = padded_to(40, &format!("# Title\n\n{directive}\n## Usage\n\n"));
+                assert_eq!(
+                    rule_requiring_toc_over(20).fix(&create_ctx(&content)).unwrap(),
+                    content,
+                    "{directive}"
                 );
             }
         }
