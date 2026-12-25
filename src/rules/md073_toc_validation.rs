@@ -377,6 +377,14 @@ impl MD073TocValidation {
         usize::try_from(limit).unwrap_or(0)
     }
 
+    /// Return a clone with `required-over-lines` disabled, for a fragment of a file.
+    pub fn without_line_limit(&self) -> Self {
+        Self {
+            required_over_lines: 0,
+            ..self.clone()
+        }
+    }
+
     /// Returns the effective TOC indent and the rule supplying it.
     pub fn effective_indent(config: &crate::config::Config) -> (i64, Option<&'static str>) {
         for name in ["MD073", "MD007"] {
