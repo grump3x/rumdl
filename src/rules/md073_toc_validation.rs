@@ -11,6 +11,7 @@ use crate::rule::{Fix, FixCapability, LintError, LintResult, LintWarning, Rule, 
 use crate::utils::anchor_styles::AnchorStyle;
 use crate::utils::header_id_utils::{extract_html_anchor_ids, is_backslash_escaped};
 use crate::utils::html_elements::is_void_element;
+use crate::utils::mkdocs_tabs::{is_tab_content, is_tab_marker, opens_new_tab_set, opens_tab};
 use percent_encoding::percent_decode_str;
 use regex::Regex;
 use std::borrow::Cow;
@@ -789,7 +790,9 @@ impl MD073TocValidation {
         let offset = info.byte_offset + info.indent;
         // The parser does not know the containers of a flavor. It can read their lines as a
         // paragraph, code or a definition, together with the text above the container.
-        let is_misread = |kind| kind == BlockKind::BlockStart && info.in_flavor_container();
+        let in_flavor_container = info.in_flavor_container()
+            || (ctx.flavor == MarkdownFlavor::MkDocs && opens_tab(info.content(ctx.content)));
+        let is_misread = |kind| in_flavor_container && matches!(kind, BlockKind::BlockStart | BlockKind::BlockEnd);
         // Blocks come in source order, so the first one around the offset is the outermost.
         let events = &ctx.parser_blocks().events;
         let (_, range) = events
@@ -838,7 +841,7 @@ impl MD073TocValidation {
             .last()
     }
 
-    /// The opening line of the outermost MkDocs admonition or content tab that holds `line`
+    /// The opening line of the outermost MkDocs admonition or content tab set that holds `line`
     fn indented_container_line(ctx: &LintContext, line: usize) -> Option<usize> {
         // The body is indented by 4 columns or more, so a marker below that is outermost.
         (1..=line)
@@ -846,7 +849,28 @@ impl MD073TocValidation {
             .map(|number| (number, &ctx.lines[number - 1]))
             .take_while(|(_, info)| info.in_admonition || info.in_content_tab)
             .find(|(_, info)| info.is_container_marker && info.visual_indent < 4)
-            .map(|(number, _)| number)
+            .map(|(number, _)| Self::tab_set_line(ctx, number))
+    }
+
+    /// The first tab of the content tab set that the tab on `line` is in, or `line` itself
+    /// when it opens no tab
+    fn tab_set_line(ctx: &LintContext, line: usize) -> usize {
+        let indent = ctx.lines[line - 1].visual_indent;
+        let mut first = line;
+        for number in (1..=line).rev() {
+            let info = &ctx.lines[number - 1];
+            let text = info.content(ctx.content);
+            // `is_tab_marker` does not know the modifiers `!` and `+`.
+            if info.visual_indent == indent && (is_tab_marker(text) || opens_tab(text)) {
+                first = number;
+                if opens_new_tab_set(text) {
+                    break;
+                }
+            } else if !info.is_blank && !is_tab_content(text, indent) {
+                break;
+            }
+        }
+        first
     }
 
     /// The warning for a document that needs a TOC and has no TOC markers. Its fix inserts
@@ -3585,6 +3609,52 @@ Content.
                     ),
                     "{flavor:?}: {container:?}"
                 );
+            }
+        }
+
+        #[test]
+        fn the_toc_goes_above_the_whole_content_tab_set_of_the_first_heading() {
+            for (above, set) in [
+                ("", "=== \"A\"\n\n    Text.\n\n=== \"B\"\n\n    ## Usage\n\n"),
+                ("", "=== \"A\"\n    Text.\n=== \"B\"\n\n    ## Usage\n\n"),
+                (
+                    "",
+                    "=== \"A\"\n\n    !!! note\n\n        Text.\n\n=== \"B\"\n\n    Text.\n\n=== \"C\"\n\n    ## Usage\n\n",
+                ),
+                (
+                    "",
+                    "=== \"A\"\n\n    Text.\n\n===+ \"B\"\n\n    Text.\n\n=== \"C\"\n\n    ## Usage\n\n",
+                ),
+                // `!` starts a new set.
+                (
+                    "=== \"A\"\n\n    Text.\n\n",
+                    "===! \"B\"\n\n    Text.\n\n=== \"C\"\n\n    ## Usage\n\n",
+                ),
+                (
+                    "=== \"A\"\n    Text.\n",
+                    "===! \"B\"\n    Text.\n=== \"C\"\n\n    ## Usage\n\n",
+                ),
+                // A block between two tabs ends the set.
+                ("=== \"A\"\n\n    Text.\n\nText.\n\n", "=== \"B\"\n\n    ## Usage\n\n"),
+                ("!!! note\n    Text.\n", "!!! tip\n\n    ## Usage\n\n"),
+                ("=== \"A\"\n\n    Text.\n\n", "!!! note\n\n    ## Usage\n\n"),
+            ] {
+                let content = padded_to(40, &format!("# Title\n\n{above}{set}"));
+                let ctx = LintContext::new(&content, MarkdownFlavor::MkDocs, None);
+                let rule = rule_requiring_toc_over(20);
+                let lines: Vec<usize> = rule.check(&ctx).unwrap().iter().map(|warning| warning.line).collect();
+                assert_eq!(lines, [3 + above.lines().count()], "{above:?}, {set:?}");
+
+                let fixed = rule.fix(&ctx).unwrap();
+                let toc = "<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n";
+                let blank_above = if above.is_empty() || above.ends_with("\n\n") {
+                    ""
+                } else {
+                    "\n"
+                };
+                assert_eq!(fixed, content.replace(set, &format!("{blank_above}{toc}{set}")));
+                let ctx = LintContext::new(&fixed, MarkdownFlavor::MkDocs, None);
+                assert_eq!(rule.fix(&ctx).unwrap(), fixed);
             }
         }
 
