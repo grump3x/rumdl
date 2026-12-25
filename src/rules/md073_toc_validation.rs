@@ -253,14 +253,15 @@ fn strip_links_and_images(text: &str) -> String {
 /// MD073: Table of Contents Validation
 ///
 /// This rule validates that TOC sections match the actual document headings.
-/// It detects TOC regions via markers (`<!-- toc -->...<!-- tocstop -->`).
-///
-/// To opt into TOC validation, add markers to your document:
+/// It detects TOC regions via markers (`<!-- toc -->...<!-- tocstop -->`):
 /// ```markdown
 /// <!-- toc -->
 /// - [Section](#section)
 /// <!-- tocstop -->
 /// ```
+///
+/// With `required-over-lines = N`, a file with more than N lines also needs a TOC that
+/// ends by line N. The default is 0, which requires no TOC.
 ///
 /// ## Configuration
 ///
