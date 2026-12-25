@@ -137,6 +137,24 @@ fn the_inserted_toc_is_clean_and_stable() {
 }
 
 #[test]
+fn the_fix_inserts_no_toc_in_an_mdx_file() {
+    // MD022 adds a blank line below `<div markdown>`.
+    let config = "[global]\ndisable = [\"MD022\"]\n\n[MD073]\nenabled = true\nrequired-over-lines = 20\n";
+    for start in [
+        "# Title\n\n## Usage\n\n",
+        "# Title\n\n<div markdown>\n## Usage\n\n</div>\n\n",
+    ] {
+        let content = format!("{start}{}", "Text.\n".repeat(40 - start.lines().count()));
+        let dir = workspace_with("a.mdx", config, &content);
+
+        let (_, output) = check_file_in(&dir, "a.mdx", &["--fix"]);
+
+        assert!(!output.contains("MD073"), "{output}");
+        assert_eq!(fs::read_to_string(dir.path().join("a.mdx")).unwrap(), content);
+    }
+}
+
+#[test]
 fn the_inserted_toc_does_not_take_a_heading_from_its_next_line_directive() {
     let content = format!(
         "# Title\n\nText.\n\n<!-- rumdl-disable-next-line MD026 -->\n## What is it!\n\n{}",
