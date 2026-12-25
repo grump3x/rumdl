@@ -3153,6 +3153,12 @@ Content.
         }
     }
 
+    #[test]
+    fn test_fix_capability() {
+        let rule = create_enabled_rule();
+        assert_eq!(rule.fix_capability(), FixCapability::ConditionallyFixable);
+    }
+
     mod required_over_lines {
         use super::*;
 
