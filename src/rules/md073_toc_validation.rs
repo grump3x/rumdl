@@ -3,7 +3,7 @@
 //! Validates that TOC sections match the actual document headings.
 
 use crate::lint_context::LintContext;
-use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
+use crate::rule::{Fix, FixCapability, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::utils::anchor_styles::AnchorStyle;
 use crate::utils::header_id_utils::{extract_html_anchor_ids, is_backslash_escaped};
 use percent_encoding::percent_decode_str;
@@ -31,6 +31,8 @@ struct TocRegion {
     start_line: usize,
     /// 1-indexed end line of the TOC content (before the stop marker)
     end_line: usize,
+    /// 1-indexed line of the stop marker
+    stop_marker_line: usize,
     /// Byte offset where TOC content starts
     content_start: usize,
     /// Byte offset where TOC content ends
@@ -272,6 +274,8 @@ fn strip_links_and_images(text: &str) -> String {
 /// enforce-order = true
 /// # Indent size per nesting level (default: from MD007 config, or 2)
 /// # indent = 2
+/// # Require the TOC of a file longer than this to end by this line (default: 0, disabled)
+/// required-over-lines = 0
 /// ```
 #[derive(Clone)]
 pub struct MD073TocValidation {
@@ -285,6 +289,8 @@ pub struct MD073TocValidation {
     enforce_order: bool,
     /// Indent size per nesting level (reads from MD007 config by default)
     pub indent: usize,
+    /// Files with more lines than this need a TOC that ends by this line (0 disables)
+    required_over_lines: usize,
 }
 
 impl Default for MD073TocValidation {
@@ -295,6 +301,7 @@ impl Default for MD073TocValidation {
             max_level: 4,
             enforce_order: true,
             indent: 2, // Default indent, can be overridden by MD007 config
+            required_over_lines: 0,
         }
     }
 }
@@ -307,6 +314,7 @@ impl std::fmt::Debug for MD073TocValidation {
             .field("max_level", &self.max_level)
             .field("enforce_order", &self.enforce_order)
             .field("indent", &self.indent)
+            .field("required_over_lines", &self.required_over_lines)
             .finish()
     }
 }
@@ -331,6 +339,9 @@ struct MD073Config {
     /// of MD007, or 2.
     #[schemars(range(min = 1, max = 8))]
     pub(super) indent: Option<usize>,
+    /// In a file longer than this number of lines, the table of contents must end by this
+    /// line. 0 disables the requirement.
+    pub(super) required_over_lines: usize,
 }
 
 impl Default for MD073Config {
@@ -342,6 +353,7 @@ impl Default for MD073Config {
             max_level: rule.max_level,
             enforce_order: rule.enforce_order,
             indent: None,
+            required_over_lines: rule.required_over_lines,
         }
     }
 }
@@ -355,6 +367,11 @@ impl MD073TocValidation {
     /// TOC bounds are limited to the six Markdown heading levels.
     pub fn heading_level(level: i64) -> u8 {
         level.clamp(1, 6) as u8
+    }
+
+    /// A negative limit disables the requirement, as 0 does.
+    pub fn line_limit(limit: i64) -> usize {
+        usize::try_from(limit).unwrap_or(0)
     }
 
     /// Returns the effective TOC indent and the rule supplying it.
@@ -382,54 +399,36 @@ impl MD073TocValidation {
         })
     }
 
+    /// The 1-indexed line of the first active `marker` at or below `from_line`, outside
+    /// code blocks and front matter
+    fn find_marker_line(ctx: &LintContext, marker: &Regex, from_line: usize) -> Option<usize> {
+        ctx.lines
+            .iter()
+            .enumerate()
+            .skip(from_line - 1)
+            .filter(|(_, line_info)| !line_info.in_code_block && !line_info.in_front_matter)
+            .find(|(_, line_info)| {
+                Self::has_active_marker(ctx, line_info.content(ctx.content), line_info.byte_offset, marker)
+            })
+            .map(|(idx, _)| idx + 1)
+    }
+
+    fn find_start_marker_line(ctx: &LintContext) -> Option<usize> {
+        Self::find_marker_line(ctx, &TOC_START_MARKER, 1)
+    }
+
     /// Detect TOC region using markers
     fn detect_by_markers(&self, ctx: &LintContext) -> Option<TocRegion> {
-        let mut start_line = None;
-        let mut start_byte = None;
+        let start_line = Self::find_start_marker_line(ctx)? + 1;
+        let stop_marker_line = Self::find_marker_line(ctx, &TOC_STOP_MARKER, start_line)?;
 
-        for (idx, line_info) in ctx.lines.iter().enumerate() {
-            let line_num = idx + 1;
-            let content = line_info.content(ctx.content);
-
-            // Skip if in code block or front matter
-            if line_info.in_code_block || line_info.in_front_matter {
-                continue;
-            }
-
-            // Look for start marker or stop marker
-            if let (Some(s_line), Some(s_byte)) = (start_line, start_byte) {
-                // We have a start, now look for stop marker
-                if Self::has_active_marker(ctx, content, line_info.byte_offset, &TOC_STOP_MARKER) {
-                    let end_line = line_num - 1;
-                    let content_end = line_info.byte_offset;
-
-                    // Handle case where there's no content between markers
-                    if end_line < s_line {
-                        return Some(TocRegion {
-                            start_line: s_line,
-                            end_line: s_line,
-                            content_start: s_byte,
-                            content_end: s_byte,
-                        });
-                    }
-
-                    return Some(TocRegion {
-                        start_line: s_line,
-                        end_line,
-                        content_start: s_byte,
-                        content_end,
-                    });
-                }
-            } else if Self::has_active_marker(ctx, content, line_info.byte_offset, &TOC_START_MARKER) {
-                // TOC content starts on the next line
-                if idx + 1 < ctx.lines.len() {
-                    start_line = Some(line_num + 1);
-                    start_byte = Some(ctx.lines[idx + 1].byte_offset);
-                }
-            }
-        }
-
-        None
+        Some(TocRegion {
+            start_line,
+            end_line: (stop_marker_line - 1).max(start_line),
+            stop_marker_line,
+            content_start: ctx.lines[start_line - 1].byte_offset,
+            content_end: ctx.lines[stop_marker_line - 1].byte_offset,
+        })
     }
 
     /// Detect TOC region using markers
@@ -693,6 +692,28 @@ impl MD073TocValidation {
         regenerated
     }
 
+    /// Whether `required-over-lines` applies to the document
+    fn requires_toc(&self, ctx: &LintContext) -> bool {
+        self.required_over_lines > 0 && ctx.lines.len() > self.required_over_lines
+    }
+
+    /// A warning on the whole line of a TOC marker, for a problem that only the author can solve
+    fn unfixable_marker_warning(&self, ctx: &LintContext, line: usize, message: String) -> LintWarning {
+        let width = ctx
+            .line_info(line)
+            .map_or(0, |info| info.content(ctx.content).chars().count());
+        LintWarning {
+            rule_name: Some(self.name().to_string()),
+            message,
+            line,
+            column: 1,
+            end_line: line,
+            end_column: width + 1,
+            severity: Severity::Warning,
+            fix: None,
+        }
+    }
+
     /// Generate a new TOC from expected entries (always uses nested indentation)
     fn generate_toc(&self, expected: &[ExpectedTocEntry]) -> String {
         if expected.is_empty() {
@@ -729,6 +750,10 @@ impl Rule for MD073TocValidation {
     }
 
     fn should_skip(&self, ctx: &LintContext) -> bool {
+        if self.required_over_lines > 0 {
+            return false;
+        }
+
         // Quick check: skip if no TOC markers. detect_toc_region() is
         // case-insensitive, so use a case-insensitive containment check here
         // to avoid skipping fix() on documents with uppercase markers like
@@ -742,9 +767,27 @@ impl Rule for MD073TocValidation {
 
         // Detect TOC region
         let Some(region) = self.detect_toc_region(ctx) else {
-            // No TOC found - nothing to validate
+            if self.requires_toc(ctx)
+                && let Some(line) = Self::find_start_marker_line(ctx)
+            {
+                warnings.push(self.unfixable_marker_warning(
+                    ctx,
+                    line,
+                    format!("TOC start marker at line {line} has no `<!-- tocstop -->`"),
+                ));
+            }
             return Ok(warnings);
         };
+
+        if self.requires_toc(ctx) && region.stop_marker_line > self.required_over_lines {
+            let limit = self.required_over_lines;
+            let line = region.stop_marker_line;
+            warnings.push(self.unfixable_marker_warning(
+                ctx,
+                line,
+                format!("TOC ends at line {line}, but must end by line {limit} (required-over-lines = {limit})"),
+            ));
+        }
 
         // Extract actual TOC entries
         let actual_entries = self.extract_toc_entries(ctx, &region);
@@ -816,8 +859,7 @@ impl Rule for MD073TocValidation {
             let fix_range = region.content_start..region.content_end;
             // Generated entries carry no container prefix, so a TOC whose markers
             // sit in a blockquote is reported but not rewritten.
-            let (stop_marker_line, _) = ctx.offset_to_line_col(region.content_end);
-            let in_blockquote = [region.start_line - 1, stop_marker_line]
+            let in_blockquote = [region.start_line - 1, region.stop_marker_line]
                 .into_iter()
                 .any(|line| ctx.line_info(line).is_some_and(|info| info.blockquote.is_some()));
 
@@ -828,7 +870,7 @@ impl Rule for MD073TocValidation {
                 message,
                 line: region.start_line,
                 column: 1,
-                end_line: stop_marker_line,
+                end_line: region.stop_marker_line,
                 end_column: 1,
                 severity: Severity::Warning,
                 fix: (!in_blockquote).then(|| Fix::new(fix_range, new_toc)),
@@ -853,6 +895,10 @@ impl Rule for MD073TocValidation {
         let warnings =
             crate::utils::fix_utils::filter_warnings_by_inline_config(warnings, ctx.inline_config(), self.name());
         crate::utils::fix_utils::apply_warning_fixes(ctx.content, &warnings).map_err(LintError::InvalidInput)
+    }
+
+    fn fix_capability(&self) -> FixCapability {
+        FixCapability::ConditionallyFixable
     }
 
     fn category(&self) -> RuleCategory {
@@ -887,6 +933,8 @@ max-level = 4
 enforce-order = true
 # Indentation per nesting level (defaults to MD007's indent value)
 indent = 2
+# In a file longer than this number of lines, the TOC must end by this line (0 disables)
+required-over-lines = 0
 "#,
         )
         .ok()?;
@@ -921,6 +969,15 @@ indent = 2
             // Parse enforce-order
             if let Some(enforce_order) = rule_config.values.get("enforce-order").and_then(toml::Value::as_bool) {
                 rule.enforce_order = enforce_order;
+            }
+
+            // Parse required-over-lines
+            if let Some(limit) = rule_config
+                .values
+                .get("required-over-lines")
+                .and_then(toml::Value::as_integer)
+            {
+                rule.required_over_lines = Self::line_limit(limit);
             }
         }
 
@@ -3021,6 +3078,103 @@ Content.
         fn quoted_heading_in_a_quoted_code_block_is_not_listed() {
             let content = "# T\n\n<!-- toc -->\n\n<!-- tocstop -->\n\n> ```\n> ## Q\n> ```\n";
             assert_eq!(warnings(content), 0);
+        }
+    }
+
+    mod required_over_lines {
+        use super::*;
+
+        fn rule_requiring_toc_over(lines: usize) -> MD073TocValidation {
+            MD073TocValidation {
+                required_over_lines: lines,
+                ..create_enabled_rule()
+            }
+        }
+
+        fn padded_to(line_count: usize, start: &str) -> String {
+            let mut content = start.to_string();
+            while content.lines().count() < line_count {
+                content.push_str("Text.\n");
+            }
+            assert_eq!(content.lines().count(), line_count);
+            content
+        }
+
+        fn document_with_stop_marker_on_line_25() -> String {
+            let introduction = "Text.\n".repeat(19);
+            let content = padded_to(
+                40,
+                &format!(
+                    "# Title\n\n{introduction}\n<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n## Usage\n\n"
+                ),
+            );
+            assert_eq!(content.lines().nth(24), Some("<!-- tocstop -->"));
+            content
+        }
+
+        fn reported(rule: &MD073TocValidation, content: &str) -> Vec<(usize, String)> {
+            rule.check(&create_ctx(content))
+                .unwrap()
+                .into_iter()
+                .map(|warning| (warning.line, warning.message))
+                .collect()
+        }
+
+        #[test]
+        fn a_toc_that_ends_below_the_limit_is_reported_on_the_stop_marker() {
+            assert_eq!(
+                reported(&rule_requiring_toc_over(20), &document_with_stop_marker_on_line_25()),
+                [(
+                    25,
+                    "TOC ends at line 25, but must end by line 20 (required-over-lines = 20)".to_string()
+                )]
+            );
+        }
+
+        #[test]
+        fn a_toc_that_ends_below_the_limit_is_not_changed_by_the_fix() {
+            let content = document_with_stop_marker_on_line_25();
+            let fixed = rule_requiring_toc_over(20).fix(&create_ctx(&content)).unwrap();
+            assert_eq!(fixed, content);
+        }
+
+        #[test]
+        fn a_file_of_exactly_the_limit_has_no_new_warnings() {
+            let content = document_with_stop_marker_on_line_25();
+            assert_eq!(reported(&rule_requiring_toc_over(40), &content), []);
+            assert_eq!(reported(&create_enabled_rule(), &content), []);
+        }
+
+        #[test]
+        fn a_toc_that_ends_on_the_limit_is_accepted() {
+            let content = document_with_stop_marker_on_line_25();
+            assert_eq!(reported(&rule_requiring_toc_over(25), &content), []);
+        }
+
+        #[test]
+        fn a_start_marker_with_no_stop_marker_is_reported_and_not_fixed() {
+            let content = padded_to(40, "# Title\n\nText.\n\n<!-- toc -->\n\n## Usage\n\n");
+            let rule = rule_requiring_toc_over(20);
+            assert_eq!(
+                reported(&rule, &content),
+                [(5, "TOC start marker at line 5 has no `<!-- tocstop -->`".to_string())]
+            );
+            assert_eq!(rule.fix(&create_ctx(&content)).unwrap(), content);
+        }
+
+        #[test]
+        fn a_start_marker_on_the_last_line_is_reported() {
+            let content = format!("# Title\n\n{}<!-- toc -->", "Text.\n".repeat(27));
+            assert_eq!(
+                reported(&rule_requiring_toc_over(20), &content),
+                [(30, "TOC start marker at line 30 has no `<!-- tocstop -->`".to_string())]
+            );
+        }
+
+        #[test]
+        fn a_short_file_with_a_start_marker_and_no_stop_marker_is_not_reported() {
+            let content = padded_to(15, "# Title\n\n<!-- toc -->\n\n## Usage\n\n");
+            assert_eq!(reported(&rule_requiring_toc_over(20), &content), []);
         }
     }
 }
