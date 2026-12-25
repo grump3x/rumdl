@@ -2,14 +2,24 @@
 
 use std::fs;
 use std::process::Command;
+use tempfile::TempDir;
 
-fn check(config: &str, content: &str) -> (Option<i32>, String) {
+fn workspace(config: &str, content: &str) -> TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join(".rumdl.toml"), config).unwrap();
     fs::write(dir.path().join("reference.md"), content).unwrap();
+    dir
+}
+
+fn check(config: &str, content: &str) -> (Option<i32>, String) {
+    check_in(&workspace(config, content), &[])
+}
+
+fn check_in(dir: &TempDir, options: &[&str]) -> (Option<i32>, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
         .current_dir(dir.path())
         .args(["check", "--no-cache", "reference.md"])
+        .args(options)
         .output()
         .unwrap();
     let text = format!(
@@ -75,4 +85,33 @@ fn an_inline_disable_on_the_stop_marker_accepts_a_late_toc() {
     );
 
     assert_eq!(code, Some(0), "{output}");
+}
+
+#[test]
+fn the_inserted_toc_is_clean_and_stable() {
+    let content = format!(
+        "# Title\n\nText.\n\n## Usage\n\n### Setup\n\n## License\n\n{}",
+        "Text.\n".repeat(30)
+    );
+    assert_eq!(content.lines().count(), 40);
+    let dir = workspace("[MD073]\nenabled = true\nrequired-over-lines = 20\n", &content);
+    let read = || fs::read_to_string(dir.path().join("reference.md")).unwrap();
+
+    let (code, output) = check_in(&dir, &["--fix"]);
+    assert_eq!(code, Some(0), "{output}");
+    let fixed = read();
+    assert_eq!(
+        fixed,
+        content.replace(
+            "## Usage\n",
+            "<!-- toc -->\n- [Usage](#usage)\n  - [Setup](#setup)\n- [License](#license)\n<!-- tocstop -->\n\n## Usage\n"
+        )
+    );
+
+    let (code, output) = check_in(&dir, &[]);
+    assert_eq!(code, Some(0), "{output}");
+
+    let (code, output) = check_in(&dir, &["--fix"]);
+    assert_eq!(code, Some(0), "{output}");
+    assert_eq!(read(), fixed);
 }

@@ -5192,13 +5192,13 @@
           "maximum": 6
         },
         "required-over-lines": {
-          "description": "In a file longer than this number of lines, the table of contents must end by this\nline. 0 disables the requirement.",
+          "description": "A file longer than this number of lines needs a table of contents that ends by this\nline. 0 disables the requirement.",
           "type": "integer",
           "default": 0,
           "minimum": 0
         },
         "required_over_lines": {
-          "description": "In a file longer than this number of lines, the table of contents must end by this\nline. 0 disables the requirement.",
+          "description": "A file longer than this number of lines needs a table of contents that ends by this\nline. 0 disables the requirement.",
           "type": "integer",
           "default": 0,
           "minimum": 0
