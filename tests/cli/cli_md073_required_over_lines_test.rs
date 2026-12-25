@@ -4,10 +4,26 @@ use std::fs;
 use std::process::Command;
 use tempfile::TempDir;
 
+const EMBEDDED_MARKDOWN: &str = r#"[MD073]
+enabled = true
+required-over-lines = 20
+
+[code-block-tools]
+enabled = true
+
+[code-block-tools.languages.markdown]
+lint = ["rumdl"]
+format = ["rumdl"]
+"#;
+
 fn workspace(config: &str, content: &str) -> TempDir {
+    workspace_with("reference.md", config, content)
+}
+
+fn workspace_with(file: &str, config: &str, content: &str) -> TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join(".rumdl.toml"), config).unwrap();
-    fs::write(dir.path().join("reference.md"), content).unwrap();
+    fs::write(dir.path().join(file), content).unwrap();
     dir
 }
 
@@ -16,9 +32,13 @@ fn check(config: &str, content: &str) -> (Option<i32>, String) {
 }
 
 fn check_in(dir: &TempDir, options: &[&str]) -> (Option<i32>, String) {
+    check_file_in(dir, "reference.md", options)
+}
+
+fn check_file_in(dir: &TempDir, file: &str, options: &[&str]) -> (Option<i32>, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
         .current_dir(dir.path())
-        .args(["check", "--no-cache", "reference.md"])
+        .args(["check", "--no-cache", file])
         .args(options)
         .output()
         .unwrap();
@@ -114,4 +134,72 @@ fn the_inserted_toc_is_clean_and_stable() {
     let (code, output) = check_in(&dir, &["--fix"]);
     assert_eq!(code, Some(0), "{output}");
     assert_eq!(read(), fixed);
+}
+
+fn document_with_example(example: &str) -> String {
+    format!("# Title\n\n<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n## Usage\n\n```markdown\n{example}```\n")
+}
+
+#[test]
+fn a_long_markdown_example_needs_no_toc() {
+    let text = "Text.\n".repeat(23);
+    for example in [
+        format!("## Example\n\n{text}"),
+        // An inline option makes rumdl build the rule again from the configuration.
+        format!("<!-- rumdl-configure-file {{\"MD073\":{{\"min-level\":2}}}} -->\n\n## Example\n\n{text}"),
+    ] {
+        let content = document_with_example(&example);
+        for lint_only in [true, false] {
+            let config = if lint_only {
+                EMBEDDED_MARKDOWN.replace("format = [\"rumdl\"]\n", "")
+            } else {
+                EMBEDDED_MARKDOWN.to_string()
+            };
+            let dir = workspace(&config, &content);
+
+            for options in [&[][..], &["--fix"][..]] {
+                let (code, output) = check_in(&dir, options);
+                assert_eq!(code, Some(0), "{options:?}: {output}");
+                assert!(!output.contains("MD073"), "{options:?}: {output}");
+            }
+            assert_eq!(fs::read_to_string(dir.path().join("reference.md")).unwrap(), content);
+        }
+    }
+}
+
+#[test]
+fn a_stale_toc_in_a_markdown_example_is_reported() {
+    let content = document_with_example("<!-- toc -->\n- [Old](#old)\n<!-- tocstop -->\n\n## Example\n");
+
+    let (code, output) = check(EMBEDDED_MARKDOWN, &content);
+
+    assert_eq!(code, Some(1), "{output}");
+    assert!(
+        output.contains("Table of Contents does not match document headings"),
+        "{output}"
+    );
+}
+
+#[test]
+fn a_long_rust_doc_comment_needs_no_toc() {
+    let text = "//! Text.\n".repeat(25);
+    for first_line in [
+        "Module.",
+        // An inline option makes rumdl build the rule again from the configuration.
+        "<!-- rumdl-configure-file {\"MD073\":{\"min-level\":2}} -->",
+    ] {
+        let content = format!("//! {first_line}\n//!\n//! ## Usage\n//!\n{text}pub fn f() {{}}\n");
+        let dir = workspace_with(
+            "lib.rs",
+            "[MD073]\nenabled = true\nrequired-over-lines = 20\n",
+            &content,
+        );
+
+        for options in [&[][..], &["--fix"][..]] {
+            let (code, output) = check_file_in(&dir, "lib.rs", options);
+            assert_eq!(code, Some(0), "{options:?}: {output}");
+            assert!(!output.contains("MD073"), "{options:?}: {output}");
+        }
+        assert_eq!(fs::read_to_string(dir.path().join("lib.rs")).unwrap(), content);
+    }
 }
