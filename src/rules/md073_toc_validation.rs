@@ -831,12 +831,19 @@ impl Rule for MD073TocValidation {
         let Some(region) = self.detect_toc_region(ctx) else {
             if self.requires_toc(ctx) {
                 match Self::find_start_marker_line(ctx) {
-                    Some(line) => warnings.push(self.line_warning(
-                        ctx,
-                        line,
-                        format!("TOC start marker at line {line} has no `<!-- tocstop -->`"),
-                        None,
-                    )),
+                    Some(line) => {
+                        // With no TOC region, a stop marker found here is on the start marker line.
+                        let place = match Self::find_marker_line(ctx, &TOC_STOP_MARKER, line) {
+                            Some(_) => " on a line below it",
+                            None => "",
+                        };
+                        warnings.push(self.line_warning(
+                            ctx,
+                            line,
+                            format!("TOC start marker at line {line} has no `<!-- tocstop -->`{place}"),
+                            None,
+                        ));
+                    }
                     None => warnings.extend(self.missing_toc_warning(ctx)),
                 }
             }
@@ -3396,6 +3403,20 @@ Content.
             assert_eq!(
                 reported(&rule, &content),
                 [(5, "TOC start marker at line 5 has no `<!-- tocstop -->`".to_string())]
+            );
+            assert_eq!(rule.fix(&create_ctx(&content)).unwrap(), content);
+        }
+
+        #[test]
+        fn a_stop_marker_on_the_line_of_the_start_marker_is_reported_and_not_fixed() {
+            let content = padded_to(40, "# Title\n\n<!-- toc --><!-- tocstop -->\n\n## Usage\n\n");
+            let rule = rule_requiring_toc_over(20);
+            assert_eq!(
+                reported(&rule, &content),
+                [(
+                    3,
+                    "TOC start marker at line 3 has no `<!-- tocstop -->` on a line below it".to_string()
+                )]
             );
             assert_eq!(rule.fix(&create_ctx(&content)).unwrap(), content);
         }
