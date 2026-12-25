@@ -2,6 +2,7 @@
 //!
 //! Validates that TOC sections match the actual document headings.
 
+use crate::config::MarkdownFlavor;
 use crate::lint_context::LintContext;
 use crate::lint_context::types::{HeadingContainer, LineInfo};
 use crate::rule::{Fix, FixCapability, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
@@ -748,8 +749,12 @@ impl MD073TocValidation {
     }
 
     /// The warning for a document that needs a TOC and has no TOC markers. Its fix inserts
-    /// the markers and the TOC. `None` when no heading would be listed.
+    /// the markers and the TOC. `None` when no heading would be listed, and in MDX, which
+    /// does not permit the HTML comments that the markers are.
     fn missing_toc_warning(&self, ctx: &LintContext) -> Option<LintWarning> {
+        if ctx.flavor == MarkdownFlavor::MDX {
+            return None;
+        }
         let entries = self.build_expected_toc(ctx, Self::title_line(ctx).unwrap_or(0));
         let line = Self::top_level_line(ctx, entries.first()?.heading_line);
         let blank_above = if line == 1 || ctx.lines[line - 2].is_blank {
@@ -1048,7 +1053,6 @@ required-over-lines = 0
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::MarkdownFlavor;
     use regex::Regex;
     use std::sync::LazyLock;
 
@@ -3366,6 +3370,23 @@ Content.
                     "{flavor:?}"
                 );
             }
+        }
+
+        #[test]
+        fn a_missing_toc_in_an_mdx_file_is_not_reported() {
+            let content = padded_to(40, "# Title\n\n## Usage\n\n");
+            let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
+            let rule = rule_requiring_toc_over(20);
+            assert!(rule.check(&ctx).unwrap().is_empty());
+            assert_eq!(rule.fix(&ctx).unwrap(), content);
+        }
+
+        #[test]
+        fn the_markers_in_an_mdx_file_are_still_checked() {
+            let content = document_with_stop_marker_on_line_25();
+            let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
+            let warnings = rule_requiring_toc_over(20).check(&ctx).unwrap();
+            assert_eq!(warnings.iter().map(|warning| warning.line).collect::<Vec<_>>(), [25]);
         }
 
         #[test]

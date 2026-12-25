@@ -115,3 +115,28 @@ fn the_inserted_toc_is_clean_and_stable() {
     assert_eq!(code, Some(0), "{output}");
     assert_eq!(read(), fixed);
 }
+
+#[test]
+fn the_fix_inserts_no_toc_in_an_mdx_file() {
+    for start in [
+        "# Title\n\n## Usage\n\n",
+        "# Title\n\n<div markdown>\n## Usage\n\n</div>\n\n",
+    ] {
+        let content = format!("{start}{}", "Text.\n".repeat(40 - start.lines().count()));
+        // MD022 adds a blank line below `<div markdown>`.
+        let config = "[global]\ndisable = [\"MD022\"]\n\n[MD073]\nenabled = true\nrequired-over-lines = 20\n";
+        let dir = workspace(config, "# Title\n");
+        let file = dir.path().join("a.mdx");
+        fs::write(&file, &content).unwrap();
+
+        let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .current_dir(dir.path())
+            .args(["check", "--no-cache", "--fix", "a.mdx"])
+            .output()
+            .unwrap();
+
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(!text.contains("MD073"), "{text}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), content);
+    }
+}
