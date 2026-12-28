@@ -3499,8 +3499,14 @@ Content.
             for (flavor, container) in [
                 (MarkdownFlavor::MkDocs, "!!! note\n\n    ## Usage\n\n"),
                 (MarkdownFlavor::Quarto, "::: {.callout-note}\n\n## Usage\n\n:::\n\n"),
-                (MarkdownFlavor::MkDocs, "- Text.\n\n    !!! note\n\n        ## Usage\n\n"),
-                (MarkdownFlavor::MkDocs, "[^1]: Text.\n\n    !!! note\n\n        ## Usage\n\n"),
+                (
+                    MarkdownFlavor::MkDocs,
+                    "- Text.\n\n    !!! note\n\n        ## Usage\n\n",
+                ),
+                (
+                    MarkdownFlavor::MkDocs,
+                    "[^1]: Text.\n\n    !!! note\n\n        ## Usage\n\n",
+                ),
             ] {
                 let content = padded_to(40, &format!("# Title\n\n{container}"));
                 let ctx = LintContext::new(&content, flavor, None);
@@ -3709,7 +3715,10 @@ Content.
                     3,
                 ),
                 // The directive is in a paragraph.
-                ("# Title\n\nText.\nText. <!-- rumdl-disable-next-line MD026 -->\n## Usage\n\n", 3),
+                (
+                    "# Title\n\nText.\nText. <!-- rumdl-disable-next-line MD026 -->\n## Usage\n\n",
+                    3,
+                ),
                 // These comments do not act on the line below them.
                 ("# Title\n\n<!-- note -->\n## Usage\n\n", 4),
                 ("# Title\n\n<!-- rumdl-disable-next-line MD026 -->\n\n## Usage\n\n", 5),
