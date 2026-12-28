@@ -25,11 +25,11 @@ static TOC_START_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<!-
 /// Regex for TOC stop marker: `<!-- tocstop -->` or `<!-- /toc -->`
 static TOC_STOP_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<!--\s*(?:tocstop|/toc)\s*-->").unwrap());
 
-/// Regex for extracting TOC entries: `- [text](#anchor)` or `* [text](#anchor)`
+/// Regex for extracting TOC entries: `[text](#anchor)` after a `-`, `*` or `+` list marker,
 /// with optional leading whitespace for nested items
 /// Handles nested brackets like `[`check [PATHS...]`](#check-paths)`
 static TOC_ENTRY_PATTERN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(\s*)[-*]\s+\[([^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*)\]\(#([^)]+)\)").unwrap());
+    LazyLock::new(|| Regex::new(r"^(\s*)[-*+]\s+\[([^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*)\]\(#([^)]+)\)").unwrap());
 
 /// Represents a detected TOC region in the document
 #[derive(Debug, Clone)]
@@ -1373,6 +1373,26 @@ More content.
         let ctx = create_ctx(content);
         let result = rule.check(&ctx).unwrap();
         assert!(result.is_empty(), "Expected no warnings for matching TOC");
+    }
+
+    #[test]
+    fn test_toc_with_plus_entries_matches_headings() {
+        let rule = create_enabled_rule();
+        let content = r#"# Title
+
+<!-- toc -->
+
++ [Heading 1](#heading-1)
+  + [Heading 2](#heading-2)
+
+<!-- tocstop -->
+
+## Heading 1
+
+### Heading 2
+"#;
+        let result = rule.check(&create_ctx(content)).unwrap();
+        assert!(result.is_empty(), "{result:?}");
     }
 
     #[test]

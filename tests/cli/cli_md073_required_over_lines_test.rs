@@ -137,6 +137,32 @@ fn the_inserted_toc_is_clean_and_stable() {
 }
 
 #[test]
+fn the_inserted_toc_is_stable_with_plus_list_markers() {
+    let content = format!("# Title\n\nText.\n\n## Usage\n\n### Setup\n\n{}", "Text.\n".repeat(32));
+    assert_eq!(content.lines().count(), 40);
+    let dir = workspace(
+        "[MD004]\nstyle = \"plus\"\n\n[MD073]\nenabled = true\nrequired-over-lines = 20\n",
+        &content,
+    );
+    let expected = content.replace(
+        "## Usage\n",
+        "<!-- toc -->\n+ [Usage](#usage)\n  + [Setup](#setup)\n<!-- tocstop -->\n\n## Usage\n",
+    );
+
+    for run in 1..=2 {
+        let (code, output) = check_in(&dir, &["--fix"]);
+
+        assert_eq!(code, Some(0), "run {run}: {output}");
+        assert!(!output.to_lowercase().contains("conflict"), "run {run}: {output}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("reference.md")).unwrap(),
+            expected,
+            "run {run}"
+        );
+    }
+}
+
+#[test]
 fn the_fix_inserts_no_toc_in_an_mdx_file() {
     // MD022 adds a blank line below `<div markdown>`.
     let config = "[global]\ndisable = [\"MD022\"]\n\n[MD073]\nenabled = true\nrequired-over-lines = 20\n";
