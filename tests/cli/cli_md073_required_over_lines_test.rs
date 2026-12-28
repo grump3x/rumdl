@@ -163,6 +163,25 @@ fn the_inserted_toc_is_stable_with_plus_list_markers() {
 }
 
 #[test]
+fn markers_in_place_of_the_toc_of_another_tool_get_the_toc() {
+    let content = format!(
+        "# Title\n\n<!-- toc -->\n<!-- tocstop -->\n\n## Usage\n\n## License\n\n{}",
+        "Text.\n".repeat(31)
+    );
+    let dir = workspace("[MD073]\nenabled = true\nrequired-over-lines = 20\n", &content);
+    let expected = content.replace(
+        "<!-- toc -->\n",
+        "<!-- toc -->\n- [Usage](#usage)\n- [License](#license)\n",
+    );
+
+    for _ in 0..2 {
+        let (code, output) = check_in(&dir, &["--fix"]);
+        assert_eq!(code, Some(0), "{output}");
+        assert_eq!(fs::read_to_string(dir.path().join("reference.md")).unwrap(), expected);
+    }
+}
+
+#[test]
 fn the_fix_inserts_no_toc_in_an_mdx_file() {
     // MD022 adds a blank line below `<div markdown>`.
     let config = "[global]\ndisable = [\"MD022\"]\n\n[MD073]\nenabled = true\nrequired-over-lines = 20\n";
