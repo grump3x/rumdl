@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **MD073**: the new option `required-over-lines` requires a table of contents near the start of a long file (829d0a0, dafe21c). A file with more lines than the limit must have a table of contents that ends by that line. `rumdl check --fix` inserts a missing one. The option is off by default (`required-over-lines = 0`).
+
 ## [0.4.4](https://github.com/rvben/rumdl/compare/v0.4.3...v0.4.4) - 2026-12-23
 
 ### Security

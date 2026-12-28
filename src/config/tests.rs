@@ -2596,6 +2596,8 @@ fn test_schema_rejects_values_the_loader_replaces() {
         (json!({"MD073": {"min-level": 0}}), false),
         (json!({"MD073": {"max_level": 7}}), false),
         (json!({"MD073": {"indent": 9}}), false),
+        (json!({"MD073": {"required-over-lines": 100}}), true),
+        (json!({"MD073": {"required_over_lines": -1}}), false),
         (
             json!({"MD102": {"boundaries": [{"source": ["a/**"], "deny": ["b/**"]}]}}),
             true,
