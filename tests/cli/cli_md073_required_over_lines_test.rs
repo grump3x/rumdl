@@ -1,7 +1,8 @@
 //! MD073 `required-over-lines` through the binary on a temporary workspace.
 
 use std::fs;
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 use tempfile::TempDir;
 
 const EMBEDDED_MARKDOWN: &str = r#"[MD073]
@@ -36,12 +37,21 @@ fn check_in(dir: &TempDir, options: &[&str]) -> (Option<i32>, String) {
 }
 
 fn check_file_in(dir: &TempDir, file: &str, options: &[&str]) -> (Option<i32>, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+    run_in(dir, &[&["--no-cache", file], options].concat(), "")
+}
+
+fn run_in(dir: &TempDir, arguments: &[&str], stdin: &str) -> (Option<i32>, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rumdl"))
         .current_dir(dir.path())
-        .args(["check", "--no-cache", file])
-        .args(options)
-        .output()
+        .arg("check")
+        .args(arguments)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -54,6 +64,16 @@ fn document_with_late_toc(stop_marker_line: &str) -> String {
     let introduction = "Text.\n".repeat(19);
     let body = "Text.\n".repeat(13);
     format!("# Title\n\n{introduction}\n<!-- toc -->\n- [Usage](#usage)\n{stop_marker_line}\n\n## Usage\n\n{body}")
+}
+
+fn document_with_no_toc() -> String {
+    let content = format!("# Title\n\nText.\n\n## Usage\n\n{}", "Text.\n".repeat(34));
+    assert_eq!(content.lines().count(), 40);
+    content
+}
+
+fn md073_lines(output: &str) -> Vec<&str> {
+    output.lines().filter(|line| line.contains("MD073")).collect()
 }
 
 #[test]
@@ -285,5 +305,82 @@ fn a_long_rust_doc_comment_needs_no_toc() {
             assert!(!output.contains("MD073"), "{options:?}: {output}");
         }
         assert_eq!(fs::read_to_string(dir.path().join("lib.rs")).unwrap(), content);
+    }
+}
+
+#[test]
+fn a_limit_from_an_extended_config_gives_the_same_output() {
+    let limit = "[MD073]\nenabled = true\nrequired-over-lines = 20\n";
+    let content = document_with_no_toc();
+    let (_, direct) = check(limit, &content);
+    let dir = workspace("extends = \"base.toml\"\n", &content);
+    fs::write(dir.path().join("base.toml"), limit).unwrap();
+
+    let (code, extended) = check_in(&dir, &[]);
+
+    assert_eq!(code, Some(1), "{extended}");
+    assert_eq!(md073_lines(&extended).len(), 1, "{extended}");
+    assert_eq!(md073_lines(&extended), md073_lines(&direct));
+}
+
+#[test]
+fn a_cached_result_agrees_with_the_limit_of_the_run() {
+    let dir = workspace("", &document_with_no_toc());
+
+    // Each limit runs with a cold cache and then with a warm cache.
+    for limit in [20, 20, 30, 30, 40, 40, 20] {
+        let config = format!("[MD073]\nenabled = true\nrequired-over-lines = {limit}\n");
+        fs::write(dir.path().join(".rumdl.toml"), config).unwrap();
+
+        let (code, output) = run_in(&dir, &["--cache-dir", "cache", "reference.md"], "");
+
+        if limit == 40 {
+            assert_eq!(code, Some(0), "{output}");
+        } else {
+            assert_eq!(code, Some(1), "{output}");
+            assert!(output.contains(&format!("(required-over-lines = {limit})")), "{output}");
+        }
+    }
+    assert!(dir.path().join("cache").is_dir());
+}
+
+#[test]
+fn stdin_and_a_batch_give_the_output_of_the_file() {
+    let content = document_with_no_toc();
+    let dir = workspace("[MD073]\nenabled = true\nrequired-over-lines = 20\n", &content);
+    let (_, file) = check_in(&dir, &[]);
+    assert_eq!(md073_lines(&file).len(), 1, "{file}");
+
+    for (arguments, stdin) in [
+        (&["--stdin", "--stdin-filename", "reference.md"][..], content.clone()),
+        (&["--stdin-batch"][..], format!("reference.md\0{content}\0")),
+    ] {
+        let (code, output) = run_in(&dir, arguments, &stdin);
+
+        assert_eq!(code, Some(1), "{arguments:?}: {output}");
+        assert_eq!(md073_lines(&output), md073_lines(&file), "{arguments:?}");
+    }
+}
+
+#[test]
+fn the_inserted_toc_has_the_crlf_line_endings_of_the_file() {
+    let content = document_with_no_toc();
+    let expected = content.replace(
+        "## Usage\n",
+        "<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n## Usage\n",
+    );
+    let dir = workspace(
+        "[MD073]\nenabled = true\nrequired-over-lines = 20\n",
+        &content.replace('\n', "\r\n"),
+    );
+
+    for _ in 0..2 {
+        let (code, output) = check_in(&dir, &["--fix"]);
+
+        assert_eq!(code, Some(0), "{output}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("reference.md")).unwrap(),
+            expected.replace('\n', "\r\n")
+        );
     }
 }
