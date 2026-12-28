@@ -756,8 +756,25 @@ impl MD073TocValidation {
         .flatten()
         .map(|start| ctx.offset_to_line_col(start).0)
         .chain(Self::indented_container_line(ctx, line))
+        .filter(|&start| !Self::is_in_literal_text(ctx, start))
         .min()
         .unwrap_or(line)
+    }
+
+    /// Whether text inserted directly above `line` would be in a code block, an HTML comment
+    /// or the front matter. A block that starts on `line` itself does not count.
+    fn is_in_literal_text(ctx: &LintContext, line: usize) -> bool {
+        let info = &ctx.lines[line - 1];
+        let offset = info.byte_offset;
+        info.in_front_matter
+            || ctx
+                .code_blocks
+                .iter()
+                .any(|&(start, end)| start < offset && offset < end)
+            || ctx
+                .html_comment_ranges()
+                .iter()
+                .any(|range| range.start < offset && offset < range.end)
     }
 
     /// The 1-indexed line above which the TOC goes: the outermost container of the first
@@ -860,6 +877,7 @@ impl MD073TocValidation {
     /// The warning for a document that needs a TOC and has no TOC markers. Its fix inserts
     /// the markers and the TOC. `None` when no heading would be listed, and in MDX, which
     /// does not permit the HTML comments that the markers are.
+    /// There is no fix for a line indented as list content or code: it is not at the top level.
     fn missing_toc_warning(&self, ctx: &LintContext) -> Option<LintWarning> {
         if ctx.flavor == MarkdownFlavor::MDX {
             return None;
@@ -875,14 +893,17 @@ impl MD073TocValidation {
         let toc = self.generate_toc(&entries);
         let offset = ctx.lines[line - 1].byte_offset;
         let limit = self.required_over_lines;
+        let is_top_level = ctx.lines[line - 1].visual_indent < 4;
         Some(self.line_warning(
             ctx,
             line,
             format!("Document has more than {limit} lines but no table of contents (required-over-lines = {limit})"),
-            Some(Fix::new(
-                offset..offset,
-                format!("{blank_above}<!-- toc -->\n{toc}<!-- tocstop -->\n\n"),
-            )),
+            is_top_level.then(|| {
+                Fix::new(
+                    offset..offset,
+                    format!("{blank_above}<!-- toc -->\n{toc}<!-- tocstop -->\n\n"),
+                )
+            }),
         ))
     }
 
@@ -3499,8 +3520,14 @@ Content.
             for (flavor, container) in [
                 (MarkdownFlavor::MkDocs, "!!! note\n\n    ## Usage\n\n"),
                 (MarkdownFlavor::Quarto, "::: {.callout-note}\n\n## Usage\n\n:::\n\n"),
-                (MarkdownFlavor::MkDocs, "- Text.\n\n    !!! note\n\n        ## Usage\n\n"),
-                (MarkdownFlavor::MkDocs, "[^1]: Text.\n\n    !!! note\n\n        ## Usage\n\n"),
+                (
+                    MarkdownFlavor::MkDocs,
+                    "- Text.\n\n    !!! note\n\n        ## Usage\n\n",
+                ),
+                (
+                    MarkdownFlavor::MkDocs,
+                    "[^1]: Text.\n\n    !!! note\n\n        ## Usage\n\n",
+                ),
             ] {
                 let content = padded_to(40, &format!("# Title\n\n{container}"));
                 let ctx = LintContext::new(&content, flavor, None);
@@ -3512,6 +3539,90 @@ Content.
                     ),
                     "{flavor:?}"
                 );
+            }
+        }
+
+        #[test]
+        fn the_toc_goes_to_the_expected_line_in_a_flavor() {
+            for (flavor, start, expected_line) in [
+                // The admonition is directly below a paragraph.
+                (
+                    MarkdownFlavor::MkDocs,
+                    "# Title\n\nIntro.\n!!! note\n    ## Usage\n\n",
+                    4,
+                ),
+                (
+                    MarkdownFlavor::MyST,
+                    "# Title\n\n::::{note}\n\n:::{tip}\n\n## Usage\n\n:::\n\n::::\n\n",
+                    3,
+                ),
+                (
+                    MarkdownFlavor::Quarto,
+                    "---\nabstract: |\n  ::: {.a}\n  Text.\n---\n\n# Title\n\n## Usage\n\n",
+                    9,
+                ),
+                (
+                    MarkdownFlavor::Quarto,
+                    "---\nabstract: |\n  ::: {.a}\n  Text.\n---\n\n# Title\n\n::: {.b}\n\n## Usage\n\n:::\n\n",
+                    9,
+                ),
+                (
+                    MarkdownFlavor::Quarto,
+                    "---\nkey: value\n---\n\n# Title\n\n::: {.a}\n\n## Usage\n\n:::\n\n",
+                    7,
+                ),
+                // The `:::` line is a sample, not a div.
+                (
+                    MarkdownFlavor::Quarto,
+                    "# Title\n\n```markdown\n::: {.a}\nText.\n```\n\n## Usage\n\n",
+                    8,
+                ),
+                (
+                    MarkdownFlavor::Pandoc,
+                    "# Title\n\n```markdown\n::: {.a}\nText.\n```\n\n## Usage\n\n",
+                    8,
+                ),
+                (
+                    MarkdownFlavor::Quarto,
+                    "# Title\n\n<!--\n::: {.a}\n-->\n\n## Usage\n\n",
+                    7,
+                ),
+                // The container starts with code or a comment.
+                (
+                    MarkdownFlavor::Quarto,
+                    "# Title\n\n- ```\n  a\n  ```\n\n  ## Usage\n\n",
+                    3,
+                ),
+                (MarkdownFlavor::MyST, "# Title\n\n```{tip}\n\n## Usage\n\n```\n\n", 3),
+            ] {
+                let content = padded_to(40, start);
+                let ctx = LintContext::new(&content, flavor, None);
+                let rule = rule_requiring_toc_over(20);
+                let lines: Vec<usize> = rule.check(&ctx).unwrap().iter().map(|warning| warning.line).collect();
+                assert_eq!(lines, [expected_line], "{flavor:?}: {start:?}");
+
+                let fixed = rule.fix(&ctx).unwrap();
+                assert_eq!(fixed.matches("<!-- toc -->").count(), 1, "{flavor:?}: {start:?}");
+                let ctx = LintContext::new(&fixed, flavor, None);
+                assert_eq!(rule.fix(&ctx).unwrap(), fixed, "{flavor:?}: {start:?}");
+            }
+        }
+
+        #[test]
+        fn a_missing_toc_with_no_top_level_place_is_reported_and_not_fixed() {
+            for list in ["- Card.", "1. Card."] {
+                let content = padded_to(
+                    40,
+                    &format!(
+                        "# Title\n\n<div class=\"grid cards\" markdown>\n{list}\n\n    ## Usage\n\n    Text.\n\n</div>\n\n"
+                    ),
+                );
+                let ctx = LintContext::new(&content, MarkdownFlavor::MkDocs, None);
+                let rule = rule_requiring_toc_over(20);
+                let warnings = rule.check(&ctx).unwrap();
+                assert_eq!(warnings.len(), 1, "{list}");
+                assert!(warnings[0].fix.is_none(), "{list}");
+                assert_eq!(rule.fix(&ctx).unwrap(), content, "{list}");
             }
         }
 
@@ -3709,7 +3820,10 @@ Content.
                     3,
                 ),
                 // The directive is in a paragraph.
-                ("# Title\n\nText.\nText. <!-- rumdl-disable-next-line MD026 -->\n## Usage\n\n", 3),
+                (
+                    "# Title\n\nText.\nText. <!-- rumdl-disable-next-line MD026 -->\n## Usage\n\n",
+                    3,
+                ),
                 // These comments do not act on the line below them.
                 ("# Title\n\n<!-- note -->\n## Usage\n\n", 4),
                 ("# Title\n\n<!-- rumdl-disable-next-line MD026 -->\n\n## Usage\n\n", 5),
