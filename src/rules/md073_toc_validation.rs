@@ -877,6 +877,7 @@ impl MD073TocValidation {
     /// The warning for a document that needs a TOC and has no TOC markers. Its fix inserts
     /// the markers and the TOC. `None` when no heading would be listed, and in MDX, which
     /// does not permit the HTML comments that the markers are.
+    /// There is no fix for a line indented as list content or code: it is not at the top level.
     fn missing_toc_warning(&self, ctx: &LintContext) -> Option<LintWarning> {
         if ctx.flavor == MarkdownFlavor::MDX {
             return None;
@@ -892,14 +893,17 @@ impl MD073TocValidation {
         let toc = self.generate_toc(&entries);
         let offset = ctx.lines[line - 1].byte_offset;
         let limit = self.required_over_lines;
+        let is_top_level = ctx.lines[line - 1].visual_indent < 4;
         Some(self.line_warning(
             ctx,
             line,
             format!("Document has more than {limit} lines but no table of contents (required-over-lines = {limit})"),
-            Some(Fix::new(
-                offset..offset,
-                format!("{blank_above}<!-- toc -->\n{toc}<!-- tocstop -->\n\n"),
-            )),
+            is_top_level.then(|| {
+                Fix::new(
+                    offset..offset,
+                    format!("{blank_above}<!-- toc -->\n{toc}<!-- tocstop -->\n\n"),
+                )
+            }),
         ))
     }
 
@@ -3596,6 +3600,24 @@ Content.
                 assert_eq!(fixed.matches("<!-- toc -->").count(), 1, "{flavor:?}: {start:?}");
                 let ctx = LintContext::new(&fixed, flavor, None);
                 assert_eq!(rule.fix(&ctx).unwrap(), fixed, "{flavor:?}: {start:?}");
+            }
+        }
+
+        #[test]
+        fn a_missing_toc_with_no_top_level_place_is_reported_and_not_fixed() {
+            for list in ["- Card.", "1. Card."] {
+                let content = padded_to(
+                    40,
+                    &format!(
+                        "# Title\n\n<div class=\"grid cards\" markdown>\n{list}\n\n    ## Usage\n\n    Text.\n\n</div>\n\n"
+                    ),
+                );
+                let ctx = LintContext::new(&content, MarkdownFlavor::MkDocs, None);
+                let rule = rule_requiring_toc_over(20);
+                let warnings = rule.check(&ctx).unwrap();
+                assert_eq!(warnings.len(), 1, "{list}");
+                assert!(warnings[0].fix.is_none(), "{list}");
+                assert_eq!(rule.fix(&ctx).unwrap(), content, "{list}");
             }
         }
 
