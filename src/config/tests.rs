@@ -2468,8 +2468,8 @@ fn test_schema_and_loader_agree_on_every_option_value() {
     let validator = jsonschema::validator_for(&schema).expect("generated schema is itself valid");
     let rules = crate::rules::all_rules(&Config::default());
 
-    // The loader reads these and then replaces, clamps or ignores the value. Only the
-    // schema tells the user.
+    // The loader reads these and then replaces, clamps or ignores the value. Config
+    // validation warns about some of them; for the others, only the schema tells the user.
     let stricter_on_purpose = |rule: &str, key: &str| match rule {
         "MD036" | "MD073" => true,
         "MD063" | "MD080" => matches!(key, "min-level" | "max-level"),

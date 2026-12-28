@@ -25,11 +25,30 @@ static TOC_START_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<!-
 /// Regex for TOC stop marker: `<!-- tocstop -->` or `<!-- /toc -->`
 static TOC_STOP_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<!--\s*(?:tocstop|/toc)\s*-->").unwrap());
 
-/// Regex for extracting TOC entries: `- [text](#anchor)` or `* [text](#anchor)`
+/// The opening line of a MyST `{contents}` directive
+static MYST_CONTENTS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?::{3,}|`{3,}|~{3,})[ \t]*\{contents\}").unwrap());
+
+/// The TOC formats of other tools, each the whole text of a line, with the name of the format
+static OTHER_TOC_FORMATS: LazyLock<[(&str, Regex); 4]> = LazyLock::new(|| {
+    [
+        ("[TOC]", r"^\[TOC\]$"),
+        ("[[_TOC_]]", r"^\[\[_TOC_\]\]$"),
+        ("{:toc}", r"^\{:(?:[^}]*\s)?toc(?:\s[^}]*)?\}$"),
+        ("doctoc", r"^<!--\s*START doctoc\b.*-->$"),
+    ]
+    .map(|(name, pattern)| (name, Regex::new(pattern).unwrap()))
+});
+
+/// Regex for extracting TOC entries: `[text](#anchor)` after a `-`, `*` or `+` list marker,
 /// with optional leading whitespace for nested items
 /// Handles nested brackets like `[`check [PATHS...]`](#check-paths)`
 static TOC_ENTRY_PATTERN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(\s*)[-*]\s+\[([^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*)\]\(#([^)]+)\)").unwrap());
+    LazyLock::new(|| Regex::new(r"^(\s*)[-*+]\s+\[([^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*)\]\(#([^)]+)\)").unwrap());
+
+/// A line that holds only an empty `<a>` element with an `id` or a `name`
+static ANCHOR_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^ {0,3}<a\s+(?:id|name)\s*=[^<>]*>\s*</a>\s*$").unwrap());
 
 /// Represents a detected TOC region in the document
 #[derive(Debug, Clone)]
@@ -778,21 +797,33 @@ impl MD073TocValidation {
     }
 
     /// The 1-indexed line above which the TOC goes: the outermost container of the first
-    /// listed heading, or a next-line directive directly above it
+    /// listed heading, or the next-line directives and link targets above it
     fn insertion_line(&self, ctx: &LintContext, heading_line: usize, title_line: usize) -> usize {
         let sites = collect_disable_sites(ctx.content, &ctx.code_blocks, &ctx.directive_spans());
         let mut line = Self::top_level_line(ctx, heading_line);
         // The warning stays on a line where a directive disables this rule.
         while !ctx.is_rule_disabled(self.name(), line) {
-            let directive = sites
+            let directive_line = sites
                 .iter()
-                .find(|site| site.kind == "disable-next-line" && site.scope == DisableScope::Line(line));
-            match directive.map(|site| Self::top_level_line(ctx, site.line)) {
+                .find(|site| site.kind == "disable-next-line" && site.scope == DisableScope::Line(line))
+                .map(|site| site.line);
+            // The TOC can split the block that a link target is in, but not one with a directive.
+            let attached_line = directive_line
+                .map(|directive| Self::top_level_line(ctx, directive))
+                .or_else(|| Self::link_target_line_above(ctx, line));
+            match attached_line {
                 Some(above) if above > title_line => line = above,
                 _ => break,
             }
         }
         line
+    }
+
+    /// The 1-indexed first line above `line` that is not blank, when it is a link target
+    fn link_target_line_above(ctx: &LintContext, line: usize) -> Option<usize> {
+        let above = (1..line).rev().find(|&number| !ctx.lines[number - 1].is_blank)?;
+        let info = &ctx.lines[above - 1];
+        (info.is_myst_target || ANCHOR_LINE.is_match(info.content(ctx.content))).then_some(above)
     }
 
     /// Where the outermost Markdown block that holds the text of `line` starts
@@ -874,17 +905,42 @@ impl MD073TocValidation {
         first
     }
 
+    /// The 1-indexed line and the format name of the first TOC that another tool generates
+    fn find_other_toc(ctx: &LintContext) -> Option<(usize, &'static str)> {
+        ctx.lines.iter().enumerate().find_map(|(idx, info)| {
+            let text = info.content(ctx.content).trim();
+            let name = if ctx.flavor == MarkdownFlavor::MyST && MYST_CONTENTS.is_match(text) {
+                "{contents}"
+            } else if info.in_code_block {
+                return None;
+            } else {
+                OTHER_TOC_FORMATS.iter().find(|(_, format)| format.is_match(text))?.0
+            };
+            (!Self::is_in_literal_text(ctx, idx + 1)).then_some((idx + 1, name))
+        })
+    }
+
     /// The warning for a document that needs a TOC and has no TOC markers. Its fix inserts
     /// the markers and the TOC. `None` when no heading would be listed, and in MDX, which
     /// does not permit the HTML comments that the markers are.
     /// There is no fix for a line indented as list content or code: it is not at the top level.
+    /// A TOC of another tool gets its own warning, with no fix.
     fn missing_toc_warning(&self, ctx: &LintContext) -> Option<LintWarning> {
         if ctx.flavor == MarkdownFlavor::MDX {
             return None;
         }
         let title_line = Self::title_line(ctx).unwrap_or(0);
         let entries = self.build_expected_toc(ctx, title_line);
-        let line = self.insertion_line(ctx, entries.first()?.heading_line, title_line);
+        let first_heading_line = entries.first()?.heading_line;
+        let limit = self.required_over_lines;
+        if let Some((line, name)) = Self::find_other_toc(ctx) {
+            let message = format!(
+                "Document has more than {limit} lines and a `{name}` table of contents that MD073 does not read. \
+                 Replace it with `<!-- toc -->` and `<!-- tocstop -->` (required-over-lines = {limit})"
+            );
+            return Some(self.line_warning(ctx, line, message, None));
+        }
+        let line = self.insertion_line(ctx, first_heading_line, title_line);
         let blank_above = if line == 1 || ctx.lines[line - 2].is_blank {
             ""
         } else {
@@ -892,7 +948,6 @@ impl MD073TocValidation {
         };
         let toc = self.generate_toc(&entries);
         let offset = ctx.lines[line - 1].byte_offset;
-        let limit = self.required_over_lines;
         let is_top_level = ctx.lines[line - 1].visual_indent < 4;
         Some(self.line_warning(
             ctx,
@@ -1373,6 +1428,26 @@ More content.
         let ctx = create_ctx(content);
         let result = rule.check(&ctx).unwrap();
         assert!(result.is_empty(), "Expected no warnings for matching TOC");
+    }
+
+    #[test]
+    fn test_toc_with_plus_entries_matches_headings() {
+        let rule = create_enabled_rule();
+        let content = r#"# Title
+
+<!-- toc -->
+
++ [Heading 1](#heading-1)
+  + [Heading 2](#heading-2)
+
+<!-- tocstop -->
+
+## Heading 1
+
+### Heading 2
+"#;
+        let result = rule.check(&create_ctx(content)).unwrap();
+        assert!(result.is_empty(), "{result:?}");
     }
 
     #[test]
@@ -3835,6 +3910,101 @@ Content.
         }
 
         #[test]
+        fn the_toc_goes_above_a_link_target() {
+            let rule = rule_requiring_toc_over(20);
+            for (flavor, start, expected_line) in [
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n<a id=\"old-name\"></a>\n## Usage\n\n",
+                    3,
+                ),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n<a name=\"old-name\"></a>\n## Usage\n\n",
+                    3,
+                ),
+                (MarkdownFlavor::MyST, "# Title\n\n(my-label)=\n## Usage\n\n", 3),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n<!-- rumdl-disable-next-line MD033 -->\n<a id=\"old-name\"></a>\n## Usage\n\n",
+                    3,
+                ),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n<a id=\"old-name\"></a>\n<!-- rumdl-disable-next-line MD026 -->\n## Usage\n\n",
+                    3,
+                ),
+                (
+                    MarkdownFlavor::MyST,
+                    "# Title\n\n<!-- rumdl-disable-next-line MD013 -->\n(my-label)=\n## Usage\n\n",
+                    3,
+                ),
+                (
+                    MarkdownFlavor::MyST,
+                    "# Title\n\n(my-label)=\n<!-- rumdl-disable-next-line MD026 -->\n## Usage\n\n",
+                    3,
+                ),
+                // Blank lines are between the target and the heading.
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n<a id=\"old-name\"></a>\n\n## Usage\n\n",
+                    3,
+                ),
+                (MarkdownFlavor::MyST, "# Title\n\n(my-label)=\n\n## Usage\n\n", 3),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n<a id=\"old-name\"></a>\n\n<!-- rumdl-disable-next-line MD026 -->\n## Usage\n\n",
+                    3,
+                ),
+                // The target is directly below a paragraph, a list or a table.
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\nText.\n<a id=\"old-name\"></a>\n## Usage\n\n",
+                    4,
+                ),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n- Item\n<a id=\"old-name\"></a>\n## Usage\n\n",
+                    4,
+                ),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n| a |\n|---|\n| 1 |\n<a id=\"old-name\"></a>\n## Usage\n\n",
+                    6,
+                ),
+                // These lines are not link targets.
+                (MarkdownFlavor::Standard, "# Title\n\n(my-label)=\n\n## Usage\n\n", 5),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n<a href=\"#usage\"></a>\n## Usage\n\n",
+                    4,
+                ),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n    <a id=\"old-name\"></a>\n## Usage\n\n",
+                    4,
+                ),
+            ] {
+                let content = padded_to(40, start);
+                let ctx = LintContext::new(&content, flavor, None);
+                let lines: Vec<usize> = rule.check(&ctx).unwrap().iter().map(|warning| warning.line).collect();
+                assert_eq!(lines, [expected_line], "{start:?}");
+
+                let offset = ctx.line_start_byte(expected_line).unwrap();
+                let (above, below) = content.split_at(offset);
+                let blank_above = if above.ends_with("\n\n") { "" } else { "\n" };
+                let fixed = rule.fix(&ctx).unwrap();
+                assert_eq!(
+                    fixed,
+                    format!("{above}{blank_above}<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n{below}"),
+                    "{start:?}"
+                );
+                let ctx = LintContext::new(&fixed, flavor, None);
+                assert_eq!(rule.fix(&ctx).unwrap(), fixed, "{start:?}");
+            }
+        }
+
+        #[test]
         fn a_next_line_directive_on_the_title_line_keeps_the_title_above_the_toc() {
             let content = padded_to(40, "# Title <!-- rumdl-disable-next-line MD026 -->\n## Usage\n\n");
             assert_eq!(inserted_toc(&rule_requiring_toc_over(20), &content).0, 2);
@@ -3890,6 +4060,94 @@ Content.
         fn a_short_file_with_a_start_marker_and_no_stop_marker_is_not_reported() {
             let content = padded_to(15, "# Title\n\n<!-- toc -->\n\n## Usage\n\n");
             assert_eq!(reported(&rule_requiring_toc_over(20), &content), []);
+        }
+
+        const OTHER_TOC: &str = "# Title\n\n[TOC]\n\n## Usage\n\n## License\n\n";
+
+        #[test]
+        fn the_toc_of_another_tool_is_named_and_not_fixed() {
+            let doctoc = "<!-- START doctoc generated TOC please keep comment here to allow auto update -->";
+            for (flavor, name, toc) in [
+                (MarkdownFlavor::Standard, "[TOC]", "[TOC]"),
+                (MarkdownFlavor::Standard, "[[_TOC_]]", "[[_TOC_]]"),
+                (MarkdownFlavor::Kramdown, "{:toc}", "{:toc}"),
+                (MarkdownFlavor::Kramdown, "{:toc}", "{:toc .wide}"),
+                (MarkdownFlavor::Kramdown, "{:toc}", "{: .wide toc}"),
+                (MarkdownFlavor::MyST, "{contents}", "```{contents}\n```"),
+                (MarkdownFlavor::MyST, "{contents}", "``` {contents}\n```"),
+                (
+                    MarkdownFlavor::MyST,
+                    "{contents}",
+                    ":::{contents} Contents\n:depth: 2\n:::",
+                ),
+                (MarkdownFlavor::Standard, "doctoc", doctoc),
+            ] {
+                let content = padded_to(40, &OTHER_TOC.replace("[TOC]", toc));
+                let ctx = LintContext::new(&content, flavor, None);
+                let rule = rule_requiring_toc_over(20);
+                let warnings: Vec<_> = rule
+                    .check(&ctx)
+                    .unwrap()
+                    .into_iter()
+                    .map(|warning| (warning.line, warning.message))
+                    .collect();
+                let message = format!(
+                    "Document has more than 20 lines and a `{name}` table of contents that MD073 does not read. \
+                     Replace it with `<!-- toc -->` and `<!-- tocstop -->` (required-over-lines = 20)"
+                );
+                assert_eq!(warnings, [(3, message)], "{toc}");
+                assert_eq!(rule.fix(&ctx).unwrap(), content, "{toc}");
+            }
+        }
+
+        #[test]
+        fn text_that_only_looks_like_the_toc_of_another_tool_does_not_prevent_the_fix() {
+            let rule = rule_requiring_toc_over(20);
+            for start in [
+                "# Title\n\n```text\n[TOC]\n```\n\n",
+                "# Title\n\n    [TOC]\n\n",
+                "# Title\n\n````text\n```{contents}\n```\n````\n\n",
+                "# Title\n\nPut [TOC] here.\n\n",
+                "# Title\n\n<!--\n[TOC]\n-->\n\n",
+                "---\ntoc: >\n  [TOC]\n---\n\n# Title\n\n",
+            ] {
+                let content = padded_to(40, &format!("{start}## Usage\n\n"));
+                let ctx = LintContext::new(&content, MarkdownFlavor::MyST, None);
+                assert_eq!(
+                    rule.fix(&ctx).unwrap(),
+                    content.replace(
+                        "## Usage\n",
+                        "<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n## Usage\n"
+                    ),
+                    "{start}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_contents_block_is_a_toc_only_in_the_myst_flavor() {
+            let content = padded_to(40, "# Title\n\n```{contents}\n```\n\n## Usage\n\n");
+            let rule = rule_requiring_toc_over(20);
+            assert_eq!(
+                reported(&rule, &content),
+                [(
+                    6,
+                    "Document has more than 20 lines but no table of contents (required-over-lines = 20)".to_string()
+                )]
+            );
+            assert_eq!(
+                rule.fix(&create_ctx(&content)).unwrap(),
+                content.replace(
+                    "## Usage\n",
+                    "<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n## Usage\n"
+                )
+            );
+        }
+
+        #[test]
+        fn the_toc_of_another_tool_is_accepted_in_a_file_that_needs_no_toc() {
+            assert_eq!(reported(&rule_requiring_toc_over(20), &padded_to(20, OTHER_TOC)), []);
+            assert_eq!(reported(&create_enabled_rule(), &padded_to(40, OTHER_TOC)), []);
         }
     }
 }

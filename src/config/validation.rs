@@ -408,6 +408,48 @@ fn validate_rule_regex_lists(rules: &BTreeMap<String, SourcedRuleConfig>) -> Vec
     warnings
 }
 
+/// Rule options that a rule reads as a number and brings into its range without a
+/// message, as (rule, option, smallest, largest) of the numbers it accepts.
+const NUMBER_OPTIONS: &[(&str, &str, i64, i64)] = &[
+    ("MD073", "required-over-lines", 0, i64::MAX),
+    ("MD073", "indent", 0, i64::MAX),
+    ("MD073", "min-level", 1, 6),
+    ("MD073", "max-level", 1, 6),
+];
+
+/// A warning for each number outside the range of its option. As for a regular
+/// expression, a value from an `extends` target is not quoted.
+fn validate_rule_numbers(rules: &BTreeMap<String, SourcedRuleConfig>) -> Vec<ConfigValidationWarning> {
+    let mut warnings = Vec::new();
+    for &(rule, option, min, max) in NUMBER_OPTIONS {
+        let Some(rule_cfg) = rules.get(rule) else {
+            continue;
+        };
+        let Some(number) = rule_cfg.values.get(option).and_then(|v| v.value.as_integer()) else {
+            continue;
+        };
+        if (min..=max).contains(&number) {
+            continue;
+        }
+        let shown: &dyn std::fmt::Display = if rule_cfg.withheld_keys.contains(option) {
+            &crate::config::WITHHELD
+        } else {
+            &number
+        };
+        let expected = if max == i64::MAX {
+            format!("{min} or more")
+        } else {
+            format!("{min} to {max}")
+        };
+        warnings.push(ConfigValidationWarning {
+            message: format!("Invalid {option} for {rule}: {shown} (expected {expected})"),
+            rule: Some(rule.to_string()),
+            key: Some(option.to_string()),
+        });
+    }
+    warnings
+}
+
 /// Core validation implementation that doesn't depend on SourcedConfig type parameter.
 fn validate_config_sourced_impl(
     rules: &BTreeMap<String, SourcedRuleConfig>,
@@ -490,6 +532,7 @@ fn validate_config_sourced_impl(
     // verbosity, so the problem is reported here, where config warnings are shown
     // and `--deny-config-warnings` can fail the run.
     warnings.extend(validate_rule_regex_lists(rules));
+    warnings.extend(validate_rule_numbers(rules));
     // 3. Unknown global options (from unknown_keys). Suggestions come from the
     // dispatch table itself, so a newly added global key is suggestible without a
     // second list to keep in step, plus the keys holding a table or a path rather
