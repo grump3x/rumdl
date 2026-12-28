@@ -756,8 +756,25 @@ impl MD073TocValidation {
         .flatten()
         .map(|start| ctx.offset_to_line_col(start).0)
         .chain(Self::indented_container_line(ctx, line))
+        .filter(|&start| !Self::is_in_literal_text(ctx, start))
         .min()
         .unwrap_or(line)
+    }
+
+    /// Whether text inserted directly above `line` would be in a code block, an HTML comment
+    /// or the front matter. A block that starts on `line` itself does not count.
+    fn is_in_literal_text(ctx: &LintContext, line: usize) -> bool {
+        let info = &ctx.lines[line - 1];
+        let offset = info.byte_offset;
+        info.in_front_matter
+            || ctx
+                .code_blocks
+                .iter()
+                .any(|&(start, end)| start < offset && offset < end)
+            || ctx
+                .html_comment_ranges()
+                .iter()
+                .any(|range| range.start < offset && offset < range.end)
     }
 
     /// The 1-indexed line above which the TOC goes: the outermost container of the first
@@ -3518,6 +3535,67 @@ Content.
                     ),
                     "{flavor:?}"
                 );
+            }
+        }
+
+        #[test]
+        fn the_toc_goes_to_the_expected_line_in_a_flavor() {
+            for (flavor, start, expected_line) in [
+                // The admonition is directly below a paragraph.
+                (
+                    MarkdownFlavor::MkDocs,
+                    "# Title\n\nIntro.\n!!! note\n    ## Usage\n\n",
+                    4,
+                ),
+                (
+                    MarkdownFlavor::MyST,
+                    "# Title\n\n::::{note}\n\n:::{tip}\n\n## Usage\n\n:::\n\n::::\n\n",
+                    3,
+                ),
+                (
+                    MarkdownFlavor::Quarto,
+                    "---\nabstract: |\n  ::: {.a}\n  Text.\n---\n\n# Title\n\n## Usage\n\n",
+                    9,
+                ),
+                (
+                    MarkdownFlavor::Quarto,
+                    "---\nkey: value\n---\n\n# Title\n\n::: {.a}\n\n## Usage\n\n:::\n\n",
+                    7,
+                ),
+                // The `:::` line is a sample, not a div.
+                (
+                    MarkdownFlavor::Quarto,
+                    "# Title\n\n```markdown\n::: {.a}\nText.\n```\n\n## Usage\n\n",
+                    8,
+                ),
+                (
+                    MarkdownFlavor::Pandoc,
+                    "# Title\n\n```markdown\n::: {.a}\nText.\n```\n\n## Usage\n\n",
+                    8,
+                ),
+                (
+                    MarkdownFlavor::Quarto,
+                    "# Title\n\n<!--\n::: {.a}\n-->\n\n## Usage\n\n",
+                    7,
+                ),
+                // The container starts with code or a comment.
+                (
+                    MarkdownFlavor::Quarto,
+                    "# Title\n\n- ```\n  a\n  ```\n\n  ## Usage\n\n",
+                    3,
+                ),
+                (MarkdownFlavor::MyST, "# Title\n\n```{tip}\n\n## Usage\n\n```\n\n", 3),
+            ] {
+                let content = padded_to(40, start);
+                let ctx = LintContext::new(&content, flavor, None);
+                let rule = rule_requiring_toc_over(20);
+                let lines: Vec<usize> = rule.check(&ctx).unwrap().iter().map(|warning| warning.line).collect();
+                assert_eq!(lines, [expected_line], "{flavor:?}: {start:?}");
+
+                let fixed = rule.fix(&ctx).unwrap();
+                assert_eq!(fixed.matches("<!-- toc -->").count(), 1, "{flavor:?}: {start:?}");
+                let ctx = LintContext::new(&fixed, flavor, None);
+                assert_eq!(rule.fix(&ctx).unwrap(), fixed, "{flavor:?}: {start:?}");
             }
         }
 
