@@ -142,6 +142,9 @@ Some rules conflict with rustdoc conventions and never run on doc comments:
 | [MD054](md054.md) | The shortcut form `[crate::module]` is the canonical intra-doc link syntax                  |
 | [MD102](md102.md) | A doc block has no file path to match the link boundaries against                           |
 
+The `required-over-lines` limit of [MD073](md073.md) from the configuration file
+does not apply to a doc comment.
+
 To turn off other rules for Rust files only, use
 [`per-file-ignores`](global-settings.md#per-file-ignores):
 
