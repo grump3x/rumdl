@@ -26,7 +26,8 @@ static TOC_START_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<!-
 static TOC_STOP_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<!--\s*(?:tocstop|/toc)\s*-->").unwrap());
 
 /// The opening line of a MyST `{contents}` directive
-static MYST_CONTENTS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?::{3,}|`{3,}|~{3,})\{contents\}").unwrap());
+static MYST_CONTENTS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?::{3,}|`{3,}|~{3,})[ \t]*\{contents\}").unwrap());
 
 /// The TOC formats of other tools, each the whole text of a line, with the name of the format
 static OTHER_TOC_FORMATS: LazyLock<[(&str, Regex); 4]> = LazyLock::new(|| {
@@ -4073,6 +4074,7 @@ Content.
                 (MarkdownFlavor::Kramdown, "{:toc}", "{:toc .wide}"),
                 (MarkdownFlavor::Kramdown, "{:toc}", "{: .wide toc}"),
                 (MarkdownFlavor::MyST, "{contents}", "```{contents}\n```"),
+                (MarkdownFlavor::MyST, "{contents}", "``` {contents}\n```"),
                 (
                     MarkdownFlavor::MyST,
                     "{contents}",
@@ -4120,6 +4122,26 @@ Content.
                     "{start}"
                 );
             }
+        }
+
+        #[test]
+        fn a_contents_block_is_a_toc_only_in_the_myst_flavor() {
+            let content = padded_to(40, "# Title\n\n```{contents}\n```\n\n## Usage\n\n");
+            let rule = rule_requiring_toc_over(20);
+            assert_eq!(
+                reported(&rule, &content),
+                [(
+                    6,
+                    "Document has more than 20 lines but no table of contents (required-over-lines = 20)".to_string()
+                )]
+            );
+            assert_eq!(
+                rule.fix(&create_ctx(&content)).unwrap(),
+                content.replace(
+                    "## Usage\n",
+                    "<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n## Usage\n"
+                )
+            );
         }
 
         #[test]
