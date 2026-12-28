@@ -31,6 +31,10 @@ static TOC_STOP_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<!--
 static TOC_ENTRY_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\s*)[-*]\s+\[([^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*)\]\(#([^)]+)\)").unwrap());
 
+/// A line that holds only an empty `<a>` element with an `id` or a `name`
+static ANCHOR_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^ {0,3}<a\s+(?:id|name)\s*=[^<>]*>\s*</a>\s*$").unwrap());
+
 /// Represents a detected TOC region in the document
 #[derive(Debug, Clone)]
 struct TocRegion {
@@ -778,21 +782,30 @@ impl MD073TocValidation {
     }
 
     /// The 1-indexed line above which the TOC goes: the outermost container of the first
-    /// listed heading, or a next-line directive directly above it
+    /// listed heading, or the next-line directives and link targets directly above it
     fn insertion_line(&self, ctx: &LintContext, heading_line: usize, title_line: usize) -> usize {
         let sites = collect_disable_sites(ctx.content, &ctx.code_blocks, &ctx.directive_spans());
         let mut line = Self::top_level_line(ctx, heading_line);
         // The warning stays on a line where a directive disables this rule.
         while !ctx.is_rule_disabled(self.name(), line) {
-            let directive = sites
+            let directive_line = sites
                 .iter()
-                .find(|site| site.kind == "disable-next-line" && site.scope == DisableScope::Line(line));
-            match directive.map(|site| Self::top_level_line(ctx, site.line)) {
+                .find(|site| site.kind == "disable-next-line" && site.scope == DisableScope::Line(line))
+                .map(|site| site.line);
+            let attached_line = directive_line.or_else(|| Self::link_target_line_above(ctx, line));
+            match attached_line.map(|attached| Self::top_level_line(ctx, attached)) {
                 Some(above) if above > title_line => line = above,
                 _ => break,
             }
         }
         line
+    }
+
+    /// The 1-indexed line directly above `line`, when it is a link target
+    fn link_target_line_above(ctx: &LintContext, line: usize) -> Option<usize> {
+        let above = line - 1;
+        let info = ctx.line_info(above)?;
+        (info.is_myst_target || ANCHOR_LINE.is_match(info.content(ctx.content))).then_some(above)
     }
 
     /// Where the outermost Markdown block that holds the text of `line` starts
@@ -3831,6 +3844,78 @@ Content.
                 let content = padded_to(40, start);
                 let (line, inserted) = inserted_toc(&rule_requiring_toc_over(20), &content);
                 assert_eq!((line, inserted.trim_start()), (expected_line, toc), "{start:?}");
+            }
+        }
+
+        #[test]
+        fn the_toc_goes_above_a_link_target() {
+            let rule = rule_requiring_toc_over(20);
+            for (flavor, start, expected_line) in [
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n<a id=\"old-name\"></a>\n## Usage\n\n",
+                    3,
+                ),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n<a name=\"old-name\"></a>\n## Usage\n\n",
+                    3,
+                ),
+                (MarkdownFlavor::MyST, "# Title\n\n(my-label)=\n## Usage\n\n", 3),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n<!-- rumdl-disable-next-line MD033 -->\n<a id=\"old-name\"></a>\n## Usage\n\n",
+                    3,
+                ),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n<a id=\"old-name\"></a>\n<!-- rumdl-disable-next-line MD026 -->\n## Usage\n\n",
+                    3,
+                ),
+                (
+                    MarkdownFlavor::MyST,
+                    "# Title\n\n<!-- rumdl-disable-next-line MD013 -->\n(my-label)=\n## Usage\n\n",
+                    3,
+                ),
+                (
+                    MarkdownFlavor::MyST,
+                    "# Title\n\n(my-label)=\n<!-- rumdl-disable-next-line MD026 -->\n## Usage\n\n",
+                    3,
+                ),
+                // These lines are not link targets directly above the heading.
+                (MarkdownFlavor::Standard, "# Title\n\n(my-label)=\n\n## Usage\n\n", 5),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n<a id=\"old-name\"></a>\n\n## Usage\n\n",
+                    5,
+                ),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n<a href=\"#usage\"></a>\n## Usage\n\n",
+                    4,
+                ),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n    <a id=\"old-name\"></a>\n## Usage\n\n",
+                    4,
+                ),
+            ] {
+                let content = padded_to(40, start);
+                let ctx = LintContext::new(&content, flavor, None);
+                let lines: Vec<usize> = rule.check(&ctx).unwrap().iter().map(|warning| warning.line).collect();
+                assert_eq!(lines, [expected_line], "{start:?}");
+
+                let offset = ctx.line_start_byte(expected_line).unwrap();
+                let (above, below) = content.split_at(offset);
+                let blank_above = if above.ends_with("\n\n") { "" } else { "\n" };
+                let fixed = rule.fix(&ctx).unwrap();
+                assert_eq!(
+                    fixed,
+                    format!("{above}{blank_above}<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n{below}"),
+                    "{start:?}"
+                );
+                let ctx = LintContext::new(&fixed, flavor, None);
+                assert_eq!(rule.fix(&ctx).unwrap(), fixed, "{start:?}");
             }
         }
 
