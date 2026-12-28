@@ -157,6 +157,20 @@ fn the_inserted_toc_is_clean_and_stable() {
 }
 
 #[test]
+fn the_inserted_toc_goes_above_a_link_target_with_the_default_rules() {
+    let content = document_with_no_toc().replace("Text.\n\n## Usage", "<a id=\"old\"></a>\n## Usage");
+    let dir = workspace("[MD073]\nenabled = true\nrequired-over-lines = 20\n", &content);
+    check_in(&dir, &["--fix"]);
+
+    let fixed = fs::read_to_string(dir.path().join("reference.md")).unwrap();
+    let toc = "<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n<a id=\"old\"></a>\n\n## Usage\n";
+    assert!(fixed.contains(toc), "{fixed}");
+
+    check_in(&dir, &["--fix"]);
+    assert_eq!(fs::read_to_string(dir.path().join("reference.md")).unwrap(), fixed);
+}
+
+#[test]
 fn the_inserted_toc_is_stable_with_plus_list_markers() {
     let content = format!("# Title\n\nText.\n\n## Usage\n\n### Setup\n\n{}", "Text.\n".repeat(32));
     assert_eq!(content.lines().count(), 40);
