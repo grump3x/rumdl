@@ -797,7 +797,7 @@ impl MD073TocValidation {
     }
 
     /// The 1-indexed line above which the TOC goes: the outermost container of the first
-    /// listed heading, or the next-line directives and link targets directly above it
+    /// listed heading, or the next-line directives and link targets above it
     fn insertion_line(&self, ctx: &LintContext, heading_line: usize, title_line: usize) -> usize {
         let sites = collect_disable_sites(ctx.content, &ctx.code_blocks, &ctx.directive_spans());
         let mut line = Self::top_level_line(ctx, heading_line);
@@ -807,8 +807,11 @@ impl MD073TocValidation {
                 .iter()
                 .find(|site| site.kind == "disable-next-line" && site.scope == DisableScope::Line(line))
                 .map(|site| site.line);
-            let attached_line = directive_line.or_else(|| Self::link_target_line_above(ctx, line));
-            match attached_line.map(|attached| Self::top_level_line(ctx, attached)) {
+            // The TOC can split the block that a link target is in, but not one with a directive.
+            let attached_line = directive_line
+                .map(|directive| Self::top_level_line(ctx, directive))
+                .or_else(|| Self::link_target_line_above(ctx, line));
+            match attached_line {
                 Some(above) if above > title_line => line = above,
                 _ => break,
             }
@@ -816,10 +819,10 @@ impl MD073TocValidation {
         line
     }
 
-    /// The 1-indexed line directly above `line`, when it is a link target
+    /// The 1-indexed first line above `line` that is not blank, when it is a link target
     fn link_target_line_above(ctx: &LintContext, line: usize) -> Option<usize> {
-        let above = line - 1;
-        let info = ctx.line_info(above)?;
+        let above = (1..line).rev().find(|&number| !ctx.lines[number - 1].is_blank)?;
+        let info = &ctx.lines[above - 1];
         (info.is_myst_target || ANCHOR_LINE.is_match(info.content(ctx.content))).then_some(above)
     }
 
@@ -3941,13 +3944,36 @@ Content.
                     "# Title\n\n(my-label)=\n<!-- rumdl-disable-next-line MD026 -->\n## Usage\n\n",
                     3,
                 ),
-                // These lines are not link targets directly above the heading.
-                (MarkdownFlavor::Standard, "# Title\n\n(my-label)=\n\n## Usage\n\n", 5),
+                // Blank lines are between the target and the heading.
                 (
                     MarkdownFlavor::Standard,
                     "# Title\n\n<a id=\"old-name\"></a>\n\n## Usage\n\n",
-                    5,
+                    3,
                 ),
+                (MarkdownFlavor::MyST, "# Title\n\n(my-label)=\n\n## Usage\n\n", 3),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n<a id=\"old-name\"></a>\n\n<!-- rumdl-disable-next-line MD026 -->\n## Usage\n\n",
+                    3,
+                ),
+                // The target is directly below a paragraph, a list or a table.
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\nText.\n<a id=\"old-name\"></a>\n## Usage\n\n",
+                    4,
+                ),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n- Item\n<a id=\"old-name\"></a>\n## Usage\n\n",
+                    4,
+                ),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n| a |\n|---|\n| 1 |\n<a id=\"old-name\"></a>\n## Usage\n\n",
+                    6,
+                ),
+                // These lines are not link targets.
+                (MarkdownFlavor::Standard, "# Title\n\n(my-label)=\n\n## Usage\n\n", 5),
                 (
                     MarkdownFlavor::Standard,
                     "# Title\n\n<a href=\"#usage\"></a>\n## Usage\n\n",
