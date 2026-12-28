@@ -39,11 +39,11 @@ static OTHER_TOC_FORMATS: LazyLock<[(&str, Regex); 4]> = LazyLock::new(|| {
     .map(|(name, pattern)| (name, Regex::new(pattern).unwrap()))
 });
 
-/// Regex for extracting TOC entries: `- [text](#anchor)` or `* [text](#anchor)`
+/// Regex for extracting TOC entries: `[text](#anchor)` after a `-`, `*` or `+` list marker,
 /// with optional leading whitespace for nested items
 /// Handles nested brackets like `[`check [PATHS...]`](#check-paths)`
 static TOC_ENTRY_PATTERN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(\s*)[-*]\s+\[([^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*)\]\(#([^)]+)\)").unwrap());
+    LazyLock::new(|| Regex::new(r"^(\s*)[-*+]\s+\[([^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*)\]\(#([^)]+)\)").unwrap());
 
 /// A line that holds only an empty `<a>` element with an `id` or a `name`
 static ANCHOR_LINE: LazyLock<Regex> =
@@ -1424,6 +1424,26 @@ More content.
         let ctx = create_ctx(content);
         let result = rule.check(&ctx).unwrap();
         assert!(result.is_empty(), "Expected no warnings for matching TOC");
+    }
+
+    #[test]
+    fn test_toc_with_plus_entries_matches_headings() {
+        let rule = create_enabled_rule();
+        let content = r#"# Title
+
+<!-- toc -->
+
++ [Heading 1](#heading-1)
+  + [Heading 2](#heading-2)
+
+<!-- tocstop -->
+
+## Heading 1
+
+### Heading 2
+"#;
+        let result = rule.check(&create_ctx(content)).unwrap();
+        assert!(result.is_empty(), "{result:?}");
     }
 
     #[test]
