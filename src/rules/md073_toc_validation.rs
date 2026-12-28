@@ -3563,6 +3563,11 @@ Content.
                 ),
                 (
                     MarkdownFlavor::Quarto,
+                    "---\nabstract: |\n  ::: {.a}\n  Text.\n---\n\n# Title\n\n::: {.b}\n\n## Usage\n\n:::\n\n",
+                    9,
+                ),
+                (
+                    MarkdownFlavor::Quarto,
                     "---\nkey: value\n---\n\n# Title\n\n::: {.a}\n\n## Usage\n\n:::\n\n",
                     7,
                 ),
