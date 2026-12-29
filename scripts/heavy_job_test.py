@@ -29,6 +29,11 @@ class HeavyJob(unittest.TestCase):
         self.dir = Path(directory.name)
         self.env = {k: v for k, v in os.environ.items() if k not in MANAGED}
         self.env["RUMDL_HEAVY_LOCK"] = str(self.dir / "lock")
+        # A held job runs while this file exists. Removing the directory removes
+        # it too, so no job can outlive the test.
+        self.running = self.dir / "running"
+        self.running.touch()
+        self.until_released = f"while [ -e '{self.running}' ]; do sleep 0.02; done"
 
     def start(self, *arguments, **env):
         process = subprocess.Popen(
@@ -41,9 +46,12 @@ class HeavyJob(unittest.TestCase):
         self.addCleanup(self.stop, process)
         return process
 
+    def release(self):
+        self.running.unlink(missing_ok=True)
+
     def stop(self, process):
         # Jobs that outlive a killed wrapper hold its pipes open; let them end.
-        (self.dir / "release").touch()
+        self.release()
         if process.poll() is None:
             process.kill()
         process.communicate()
@@ -60,38 +68,36 @@ class HeavyJob(unittest.TestCase):
             time.sleep(0.01)
 
     def hold(self):
-        """Start a job that runs until the `release` file exists."""
-        started, release = self.dir / "started", self.dir / "release"
-        script = f"touch '{started}'; while [ ! -e '{release}' ]; do sleep 0.02; done"
-        process = self.start("sh", "-c", script)
+        """Start a job that runs until it is released."""
+        started = self.dir / "started"
+        process = self.start("sh", "-c", f"touch '{started}'; {self.until_released}")
         self.wait_for(started)
-        return process, release
+        return process
 
     def test_second_job_starts_only_after_the_first_ends(self):
-        first, release = self.hold()
+        first = self.hold()
         ran = self.dir / "ran"
         second = self.start("touch", str(ran))
         # The message is printed once the lock is known to be taken.
         self.assertIn(f"waiting for pid {first.pid} in ", second.stderr.readline())
         time.sleep(0.3)
         self.assertFalse(ran.exists())
-        release.touch()
+        self.release()
         self.assertEqual(second.wait(timeout=30), 0)
         self.assertTrue(ran.exists())
 
     def test_killed_holder_releases_the_lock(self):
-        first, release = self.hold()
+        first = self.hold()
         first.kill()
         first.wait()
         self.assertEqual(self.run_job("true"), (0, "", ""))
-        release.touch()
+        self.release()
 
     def test_process_left_behind_does_not_keep_the_lock(self):
-        release = self.dir / "release"
-        script = f"(while [ ! -e '{release}' ]; do sleep 0.02; done) >/dev/null 2>&1 &"
+        script = f"({self.until_released}) >/dev/null 2>&1 &"
         self.assertEqual(self.run_job("sh", "-c", script)[0], 0)
         self.assertEqual(self.run_job("true"), (0, "", ""))
-        release.touch()
+        self.release()
 
     def test_nested_job_does_not_wait_for_its_parent(self):
         self.assertEqual(
@@ -146,12 +152,38 @@ class MakeTargets(unittest.TestCase):
                 self.assertIn("heavy_job.py --tests ", self.recipe(target))
                 self.assertNotIn("heavy_job.py", self.recipe(target, CI="true"))
 
-    def test_serial_profiles_keep_their_own_thread_count(self):
+    def test_performance_targets_manage_their_own_thread_count(self):
         for target in ("test-performance", "test-complexity"):
             with self.subTest(target):
                 recipe = self.recipe(target)
                 self.assertIn("heavy_job.py cargo", recipe)
                 self.assertNotIn("--tests", recipe)
+
+    def test_complexity_bounds_workers_and_respects_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cargo = Path(tmp) / "cargo"
+            cargo.write_text('#!/bin/sh\necho "workers=${NEXTEST_TEST_THREADS-unset}"\n')
+            cargo.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if k not in (*MANAGED, "CI", "MAKEFLAGS", "MAKELEVEL")}
+            env.update(PATH=f"{tmp}:{env['PATH']}", RUMDL_HEAVY_LOCK=str(Path(tmp) / "lock"))
+            for target, override, expected in (
+                ("test-performance", {}, "unset"),
+                ("test-complexity", {}, "2"),
+                ("test-complexity", {"NEXTEST_TEST_THREADS": "1"}, "1"),
+            ):
+                with self.subTest(target=target, override=override):
+                    result = subprocess.run(
+                        ["make", target], cwd=ROOT, env={**env, **override},
+                        capture_output=True, text=True, check=True, timeout=10,
+                    )
+                    self.assertIn(f"workers={expected}", result.stdout.splitlines())
+
+    def test_concurrent_complexity_cases_use_the_measurement_clock(self):
+        # The non-Unix fallback inside MeasurementClock is the only elapsed timer.
+        source = (ROOT / "tests/perf/rule_complexity_regression_test.rs").read_text()
+        fallback = r"#\[cfg\(not\(unix\)\)\]\s*\{\s*Self\(Instant::now\(\)\)\s*\}"
+        for line in re.sub(fallback, "", source).splitlines():
+            self.assertNotRegex(line, r"\bInstant\s*::\s*now\b")
 
     def test_push_archive_is_private_to_each_run(self):
         recipe = self.recipe("test-push")

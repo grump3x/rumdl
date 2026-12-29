@@ -711,15 +711,34 @@ impl MarkdownHtmlTracker {
     }
 }
 
-/// Whether `text` contains the word "markdown" in any letter case, the spelling
-/// range `scan_markdown_open_tag` accepts for the attribute name.
+/// Whether `text` contains the word "markdown" in any letter case, including
+/// the Kelvin sign, which Python also lowercases to `k`.
 pub fn mentions_markdown(text: &str) -> bool {
-    text.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"markdown"))
+    let bytes = text.as_bytes();
+    memchr::memchr2_iter(b'm', b'M', bytes).any(|start| {
+        let tail = &bytes[start..];
+        tail.get(..8).is_some_and(|word| word.eq_ignore_ascii_case(b"markdown"))
+            || tail.get(..10).is_some_and(|word| {
+                word[..3].eq_ignore_ascii_case(b"mar")
+                    && word[3..6] == *"\u{212a}".as_bytes()
+                    && word[6..].eq_ignore_ascii_case(b"down")
+            })
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_marker_can_start_at_any_byte_and_end_at_eof() {
+        for text in ["markdown", "éMArKDoWN", "mmmAR\u{212a}dowN", "mMarkdown!"] {
+            assert!(mentions_markdown(text), "{text}");
+        }
+        for text in ["m", "markdow", "mar\u{212a}dow", "ar\u{212a}down", "mark-down"] {
+            assert!(!mentions_markdown(text), "{text}");
+        }
+    }
 
     fn opens(line: &str) -> bool {
         markdown_html_open_tag(line).is_some()

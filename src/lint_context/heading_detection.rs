@@ -70,7 +70,7 @@ const MAX_ORDERED_MARKER_DIGITS: usize = 9;
 /// Whether `text` holds nothing but spaces and tabs, the only whitespace
 /// CommonMark's block structure recognises. A no-break space is text.
 fn is_cm_blank(text: &str) -> bool {
-    text.trim_matches([' ', '\t']).is_empty()
+    text.bytes().all(|byte| matches!(byte, b' ' | b'\t'))
 }
 
 /// A list item a line opens.
@@ -395,10 +395,9 @@ fn may_hold_open_paragraph(content: &str) -> bool {
 /// the parser's own block (`in_html_block`) says so; a line the parser did not
 /// open a block on is the first line of a paragraph.
 fn starts_only_through_condition_7(content: &str) -> bool {
-    use crate::utils::html_block::NON_SPEC_BLOCK_ELEMENTS;
-    const RAW_TEXT_ELEMENTS: [&str; 4] = ["pre", "script", "style", "textarea"];
+    use crate::utils::html_block::{NON_SPEC_BLOCK_ELEMENTS, TYPE_1_BLOCK_ELEMENTS};
     crate::utils::html_block::parse_html_block_start(content).is_some_and(|(tag, closing)| {
-        NON_SPEC_BLOCK_ELEMENTS.contains(&tag.as_str()) || (closing && RAW_TEXT_ELEMENTS.contains(&tag.as_str()))
+        NON_SPEC_BLOCK_ELEMENTS.contains(&tag.as_str()) || (closing && TYPE_1_BLOCK_ELEMENTS.contains(&tag.as_str()))
     })
 }
 
@@ -1875,10 +1874,10 @@ fn parser_html_block_is_text(opener: &LineInfo) -> bool {
 ///
 /// Runs once every non-Markdown body is marked, which is what
 /// [`parser_html_block_is_text`] reads. Comments, processing instructions and
-/// declarations are tracked as comments elsewhere, MDX reads a tag alone on a
-/// line as JSX, and a block opened after a container marker would hide that
-/// marker's line from the rules, so none of those is marked. A block opened inside
-/// a quote is marked below its opening line.
+/// declarations are tracked as comments elsewhere and MDX reads a tag alone on a
+/// line as JSX, so none of those is marked. A block opened after quote or list
+/// markers is marked below its opening line, which stays visible to the rules
+/// that read those markers.
 pub(super) fn mark_parser_html_blocks(
     content: &str,
     lines: &mut [LineInfo],
@@ -1903,14 +1902,13 @@ pub(super) fn mark_parser_html_blocks(
         }
         let mut spanned = spanned;
         if !before_tag.trim().is_empty() {
-            // A block opened inside a quote (which may itself sit in list items) keeps
-            // its opening line visible to the rules, which read the quote marker there;
-            // the lines below it are raw HTML. Any other container marker leaves the
-            // whole block unmarked.
-            if !before_tag.contains('>')
-                || !before_tag
-                    .chars()
-                    .all(|c| c.is_ascii_digit() || matches!(c, '>' | ' ' | '\t' | '-' | '+' | '*' | '.' | ')'))
+            // A block opened after quote or list markers keeps its opening line
+            // visible to the rules, which read the markers there; the lines below
+            // it are raw HTML. Any other container marker (a footnote label, a
+            // definition) leaves the whole block unmarked.
+            if !before_tag
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '>' | ' ' | '\t' | '-' | '+' | '*' | '.' | ')'))
             {
                 continue;
             }
@@ -1956,15 +1954,15 @@ pub(super) fn parser_html_blocks(
 /// Detect HTML blocks in the content
 ///
 /// Follows CommonMark §4.6. Type-1 blocks (`<pre>`, `<script>`, `<style>`,
-/// `<textarea>`) run until their matching end tag or end of document and may
-/// contain blank lines. All other recognised block elements are treated as
+/// `<textarea>`) run until any Type-1 end tag or the end of their
+/// container and may contain blank lines. All other recognised block elements are treated as
 /// Type-6-style blocks that terminate at the first blank line.
 ///
 /// A block start is only recognised outside an already-open block: lines inside
 /// one are its content, so a `<pre>` nested in a `<table>` does not open a
 /// second block that can outlive the first.
-pub(super) fn detect_html_blocks(content: &str, lines: &mut [LineInfo]) {
-    use crate::utils::html_block::{TYPE_1_BLOCK_ELEMENTS, parse_html_block_start};
+pub(super) fn detect_html_blocks(content: &str, lines: &mut [LineInfo], blocks: &[(usize, usize)]) {
+    use crate::utils::html_block::{TYPE_1_BLOCK_ELEMENTS, has_type_1_end_tag, parse_html_block_start};
 
     let mut i = 0;
     while i < lines.len() {
@@ -1984,12 +1982,8 @@ pub(super) fn detect_html_blocks(content: &str, lines: &mut [LineInfo]) {
 
         // A closing tag opens a block too, one that runs to a blank line like
         // every block a Type-1 start tag does not open.
-        let closing_tag = format!("</{tag_name}>");
         let allow_blank_lines = !is_closing && TYPE_1_BLOCK_ELEMENTS.contains(&tag_name.as_str());
-
-        // Only a Type-1 block ends at its end tag; any other block runs on to
-        // the first blank line, also when its opening line closes the tag.
-        if allow_blank_lines && lines[i].content(content).contains(&closing_tag) {
+        if allow_blank_lines && has_type_1_end_tag(trimmed) {
             i += 1;
             continue;
         }
@@ -2001,8 +1995,19 @@ pub(super) fn detect_html_blocks(content: &str, lines: &mut [LineInfo]) {
         let in_block_text =
             |line: &LineInfo| line.visual_indent >= open_col && !line.content(content).trim().is_empty();
         let ends_block = |line: &LineInfo| !in_block_text(line) && line.is_blank;
+        // An indented opener can belong to a list item. The parser
+        // knows where that item ends, even across blank lines.
+        let limit = if allow_blank_lines && open_col > 0 {
+            let at = lines[i].byte_offset + lines[i].content(content).len() - trimmed.len();
+            blocks
+                .get(blocks.partition_point(|&(_, end)| end <= at))
+                .filter(|&&(start, _)| start <= at && start >= lines[i].byte_offset)
+                .map_or(content.len(), |&(_, end)| end)
+        } else {
+            content.len()
+        };
         let mut j = i + 1;
-        while j < lines.len() {
+        while j < lines.len() && lines[j].byte_offset < limit {
             if !allow_blank_lines && ends_block(&lines[j]) {
                 break;
             }
@@ -2012,10 +2017,9 @@ pub(super) fn detect_html_blocks(content: &str, lines: &mut [LineInfo]) {
                 lines[j].is_blank = false;
             }
 
-            let ends_type_1_block = allow_blank_lines && lines[j].content(content).contains(&closing_tag);
+            let ends_type_1_block = allow_blank_lines && has_type_1_end_tag(lines[j].content(content));
             j += 1;
-            // A Type-1 block ends with the line holding its end tag: the next line
-            // is Markdown again, or the start of another block.
+            // The whole line containing the end tag is HTML.
             if ends_type_1_block {
                 break;
             }

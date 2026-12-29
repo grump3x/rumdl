@@ -1,6 +1,7 @@
 """Exercise the link checks with Git revisions and a local HTTP server."""
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import shutil
@@ -12,6 +13,37 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class LycheeLookupTest(unittest.TestCase):
+    def test_only_link_checks_resolve_lychee_and_share_the_lookup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            mise = Path(directory) / "mise"
+            mise.write_text('#!/bin/sh\necho "$*" >> lookups\necho /tools/lychee\n')
+            mise.chmod(0o755)
+            lookups = Path(directory) / "lookups"
+            lookups.touch()
+
+            def recipes(*targets):
+                return subprocess.run(
+                    ["make", "-n", "-f", str(ROOT / "Makefile"), *targets],
+                    cwd=directory,
+                    env={"PATH": directory + os.pathsep + os.environ["PATH"]},
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                ).stdout
+
+            self.assertIn("scripts/check-versions.py", recipes("check-versions"))
+            self.assertEqual(lookups.read_text(), "")
+            override = recipes("check-links", "LYCHEE=lychee --timeout 1")
+            self.assertIn("scripts/check_links.py push lychee --timeout 1", override)
+            self.assertEqual(lookups.read_text(), "")
+            commands = recipes("check-links", "check-links-external")
+            self.assertIn("scripts/check_links.py push /tools/lychee", commands)
+            self.assertIn("scripts/check_links.py external /tools/lychee", commands)
+            self.assertEqual(lookups.read_text().splitlines(), ["which lychee"])
 
 
 class LinkCheckTest(unittest.TestCase):
@@ -120,6 +152,51 @@ class LinkCheckTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn(f"Inconclusive: {self.url}/200/slow (Timeout)", result.stdout)
         self.assertIn("404 Not Found", result.stdout)
+
+    def test_timeout_is_inconclusive_in_every_report_format(self):
+        timeout = {"url": "https://example.com/slow", "status": {"text": "Timeout"}}
+        missing = {
+            "url": "https://example.com/missing",
+            "status": {"text": "Rejected status code: 404 Not Found", "code": 404},
+        }
+        details = {
+            "status": {"text": "Timeout", "details": "Request timed out"},
+            "span": {"line": 1, "column": 1},
+            "duration": {"secs": 1, "nanos": 277297750},
+        }
+        lychee = self.repo / "lychee"
+        lychee.write_text('#!/bin/sh\ncat "$REPORT"\nexit 2\n', encoding="utf-8")
+        lychee.chmod(0o755)
+        saved = self.repo / "report.json"
+
+        def scan(errors, **report):
+            counts = {"successful": 0, "errors": errors, "timeouts": 1}
+            saved.write_text(json.dumps({**counts, **report}), encoding="utf-8")
+            return self.check_links("check-links-external", f"LYCHEE={lychee}", REPORT=str(saved))
+
+        def in_error_map(*errors):
+            return {"error_map": {"README.md": [timeout, *errors]}}
+
+        def in_timeout_map(*errors):
+            return {
+                "error_map": {"README.md": list(errors)} if errors else {},
+                "timeout_map": {"README.md": [{**timeout, **details}]},
+            }
+
+        for version, layout in (("0.23", in_error_map), ("0.24", in_timeout_map)):
+            with self.subTest(lychee=version):
+                result = scan(0, **layout())
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertIn("Inconclusive: https://example.com/slow (Timeout)", result.stdout)
+                self.assertIn("0 reachable, 1 inconclusive, 0 failed", result.stdout)
+
+                result = scan(1, **layout(missing))
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("0 reachable, 1 inconclusive, 1 failed", result.stdout)
+
+        with self.subTest("a timeout without a listed link"):
+            result = scan(0, error_map={})
+            self.assertNotEqual(result.returncode, 0, result.stdout)
 
     def test_site_link_checks_fragment_offline(self):
         self.write_readme("[Missing heading](https://rumdl.dev/#missing)\n", 404)

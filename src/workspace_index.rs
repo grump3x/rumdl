@@ -22,9 +22,14 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, OnceLock};
+
+mod quarto;
+pub use quarto::QuartoDocuments;
+pub(crate) use quarto::QuartoFile;
 
 use crate::lint_context::{LintContext, SourcePositions};
+use crate::rule::Severity;
 
 // =============================================================================
 // URL Decoding Helper
@@ -73,6 +78,19 @@ pub(crate) fn url_decode(s: &str) -> String {
 
     // Convert to UTF-8, falling back to original if invalid
     String::from_utf8(result).unwrap_or_else(|_| s.to_string())
+}
+
+/// Try the fragment as written before decoding it exactly once. A literal
+/// percent sign can itself be part of an anchor.
+pub(crate) fn fragment_matches(fragment: &str, matches: impl Fn(&str) -> bool) -> bool {
+    if matches(fragment) {
+        return true;
+    }
+    if fragment.contains('%') {
+        let decoded = url_decode(fragment);
+        return decoded != fragment && matches(&decoded);
+    }
+    false
 }
 
 /// Spell a file path as a link destination, the inverse of [`link_path_part`].
@@ -421,8 +439,20 @@ pub const CACHE_MAGIC: &[u8; 4] = b"RWSI";
 /// inside HTML comments. The origin is encoded by position, and an older entry
 /// has none of these links, so it would answer a run with `html-comments` on
 /// as if the document had no commented links.
+///
+/// Version 22 records Quarto include paths and same-document fragments.
+/// The assembled documents are derived from the current selection.
+///
+/// Version 23 records include positions and Pandoc heading names so IDs
+/// can be assigned in document order, including on a warm cache.
+///
+/// Version 24 preserves heading sources and attributes for plain Markdown
+/// files whose anchors change when included in a Quarto document.
+///
+/// Version 25 adds `FileIndex::inline_severities`. An older entry has no severity
+/// from a comment in the document, which is unchanged.
 #[cfg(feature = "postcard")]
-const CACHE_FORMAT_VERSION: u32 = 21;
+const CACHE_FORMAT_VERSION: u32 = 25;
 
 /// Cache file name within the version directory
 #[cfg(feature = "postcard")]
@@ -442,6 +472,10 @@ static CACHE_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 pub struct WorkspaceIndex {
     /// Map from file path to its extracted data
     files: HashMap<PathBuf, FileIndex>,
+    /// Resolved only after all files are indexed. A new run may have a
+    /// different selection or Quarto project root despite identical sources.
+    #[serde(skip)]
+    quarto_documents: OnceLock<Arc<QuartoDocuments>>,
     /// Reverse dependency graph: target file → files that link to it
     /// Used to efficiently re-lint dependent files when a target changes
     reverse_deps: HashMap<PathBuf, HashSet<PathBuf>>,
@@ -460,6 +494,9 @@ pub struct WorkspaceIndex {
 pub struct FileIndex {
     /// Headings in this file with their anchors
     pub headings: Vec<HeadingIndex>,
+    /// Includes keep their original spelling until the main document is known.
+    pub(crate) quarto: Option<Box<QuartoFile>>,
+    quarto_partial: Option<Box<quarto::PartialSource>>,
     /// Cross-file links in this file (for MD051 cross-file validation)
     pub cross_file_links: Vec<CrossFileLinkIndex>,
     /// Root-relative links (leading `/`) in this file. Resolved against the
@@ -515,6 +552,8 @@ pub struct FileIndex {
     pub persistent_transitions: Vec<(usize, HashSet<String>, HashSet<String>)>,
     /// Rules disabled at specific lines via disable-line / disable-next-line
     pub line_disabled_rules: HashMap<usize, HashSet<String>>,
+    /// The severity that a configure-file comment gives a rule in this file
+    pub inline_severities: HashMap<String, Severity>,
 }
 
 /// Information about a heading for cross-file lookup
@@ -590,6 +629,55 @@ pub struct CrossFileLinkIndex {
     pub column: usize,
     /// Where in the document the link was written.
     pub origin: LinkOrigin,
+}
+
+impl CrossFileLinkIndex {
+    fn key(&self, root_relative: bool) -> (usize, bool, &str, &str) {
+        let path = if root_relative {
+            self.target_path.as_str()
+        } else {
+            strip_query_and_fragment(&self.target_path)
+        };
+        (self.line, self.origin == LinkOrigin::HtmlComment, &self.fragment, path)
+    }
+
+    fn prefers(&self, other: &Self) -> bool {
+        !self.target_path.contains('?') && other.target_path.contains('?')
+    }
+}
+
+/// Keep the first position for each link, even when a later rule supplies
+/// a better spelling. The temporary keys borrow the paths and fragments.
+fn merge_links(links: &mut Vec<CrossFileLinkIndex>, incoming: Vec<CrossFileLinkIndex>, root_relative: bool) {
+    if incoming.is_empty() {
+        return;
+    }
+    if links.is_empty() {
+        *links = incoming;
+    } else {
+        links.extend(incoming);
+    }
+    if links.len() < 2 {
+        return;
+    }
+    let mut positions = indexmap::IndexMap::with_capacity(links.len());
+    for (i, link) in links.iter().enumerate() {
+        let selected = positions.entry(link.key(root_relative)).or_insert(i);
+        if *selected != i && links[*selected].prefers(link) {
+            *selected = i;
+        }
+    }
+    if positions.len() == links.len() {
+        return;
+    }
+
+    // The nth distinct link first occurs at or after n. Moving its chosen
+    // entry forward cannot displace a later link's chosen entry.
+    let selected: Vec<_> = positions.into_values().collect();
+    for (dest, &source) in selected.iter().enumerate() {
+        links.swap(dest, source);
+    }
+    links.truncate(selected.len());
 }
 
 /// A path input whose filesystem state can affect MD057's per-file verdict.
@@ -792,21 +880,26 @@ impl WorkspaceIndex {
     /// target is looked up as given, then under its workspace key, then under
     /// its canonical path, so each of those runs finds the file it indexed.
     pub fn get_resolved_file(&self, target: &Path) -> Option<&FileIndex> {
+        self.resolved_entry(target).map(|(_, file)| file)
+    }
+
+    fn resolved_entry(&self, target: &Path) -> Option<(&PathBuf, &FileIndex)> {
         let normalized = normalize_relative_path(target);
-        if let Some(index) = self.files.get(&normalized) {
+        if let Some(index) = self.files.get_key_value(&normalized) {
             return Some(index);
         }
-        if let Some(index) = self.files.get(&workspace_key(&normalized)) {
+        if let Some(index) = self.files.get_key_value(&workspace_key(&normalized)) {
             return Some(index);
         }
         // The editor keys files by `canonicalize_for_matching`, which differs
         // from a bare canonical path on Windows (no `\\?\` prefix).
         let canonical = normalized.canonicalize().ok()?;
         let matching = crate::discovery::canonicalize_for_matching(&normalized);
-        [Some(canonical), matching]
-            .into_iter()
-            .flatten()
-            .find_map(|path| self.files.get(&path).or_else(|| self.files.get(&workspace_key(&path))))
+        [Some(canonical), matching].into_iter().flatten().find_map(|path| {
+            self.files
+                .get_key_value(&path)
+                .or_else(|| self.files.get_key_value(&workspace_key(&path)))
+        })
     }
 
     /// The run's supplied document set, if it has one.
@@ -821,6 +914,15 @@ impl WorkspaceIndex {
 
     /// Insert or update a file's index data
     pub fn insert_file(&mut self, path: PathBuf, index: FileIndex) {
+        if let Some(graph) = self.quarto_documents.get()
+            && (graph.has_includes || !index.quarto_includes().is_empty())
+            && self
+                .files
+                .get(&path)
+                .is_none_or(|old| old.quarto_inputs_changed(&index))
+        {
+            self.quarto_documents.take();
+        }
         self.files.insert(path, index);
         self.version = self.version.wrapping_add(1);
     }
@@ -832,6 +934,9 @@ impl WorkspaceIndex {
 
         let result = self.files.remove(path);
         if result.is_some() {
+            if self.quarto_documents.get().is_some_and(|graph| graph.has_includes) {
+                self.quarto_documents.take();
+            }
             self.version = self.version.wrapping_add(1);
         }
         result
@@ -885,6 +990,7 @@ impl WorkspaceIndex {
     /// Clear the entire index
     pub fn clear(&mut self) {
         self.files.clear();
+        self.quarto_documents.take();
         self.reverse_deps.clear();
         self.version = self.version.wrapping_add(1);
     }
@@ -906,18 +1012,15 @@ impl WorkspaceIndex {
             self.reverse_deps.entry(target).or_default().insert(path.to_path_buf());
         }
 
-        self.files.insert(path.to_path_buf(), index);
-        self.version = self.version.wrapping_add(1);
+        self.insert_file(path.to_path_buf(), index);
     }
 
-    /// Get files that depend on (link to) the given file
-    ///
-    /// Returns a list of file paths that contain links targeting this file.
-    /// Used to re-lint dependent files when a target file changes.
+    /// Files linking here, and other sources in each Quarto document this
+    /// file contributes to. An anchor change can affect any of those sources.
     pub fn get_dependents(&self, path: &Path) -> Vec<PathBuf> {
-        self.reverse_deps
-            .get(path)
-            .map_or_default(|set| set.iter().cloned().collect())
+        let mut dependents = self.reverse_deps.get(path).cloned().unwrap_or_default();
+        dependents.extend(self.quarto_peers(path).map(Path::to_owned));
+        dependents.into_iter().collect()
     }
 
     /// Check if a file needs re-indexing based on its content hash
@@ -1162,6 +1265,8 @@ impl FileIndex {
         // look like no change and leave a stale diagnostic on screen.
         let Self {
             headings,
+            quarto,
+            quarto_partial,
             cross_file_links,
             root_relative_links,
             md057_link_targets,
@@ -1178,9 +1283,12 @@ impl FileIndex {
             file_disabled_rules,
             persistent_transitions,
             line_disabled_rules,
+            inline_severities,
         } = self;
 
         headings != &other.headings
+            || quarto != &other.quarto
+            || quarto_partial != &other.quarto_partial
             || cross_file_links != &other.cross_file_links
             || root_relative_links != &other.root_relative_links
             || md057_link_targets != &other.md057_link_targets
@@ -1193,6 +1301,18 @@ impl FileIndex {
             || file_disabled_rules != &other.file_disabled_rules
             || persistent_transitions != &other.persistent_transitions
             || line_disabled_rules != &other.line_disabled_rules
+            || inline_severities != &other.inline_severities
+    }
+
+    /// Record what the inline comments of the file say about the rules, for the
+    /// checks that run on the index alone.
+    pub fn record_inline_config(&mut self, inline_config: &crate::inline_config::InlineConfig) {
+        (
+            self.file_disabled_rules,
+            self.persistent_transitions,
+            self.line_disabled_rules,
+        ) = inline_config.export_for_file_index();
+        self.inline_severities = inline_config.rule_severities();
     }
 
     /// Add a heading to the index
@@ -1249,19 +1369,7 @@ impl FileIndex {
     /// generated heading slugs, custom heading IDs, HTML anchors, and
     /// attribute anchors.
     pub fn has_anchor_with_case(&self, anchor: &str, ignore_case: bool) -> bool {
-        if self.lookup_anchor(anchor, ignore_case) {
-            return true;
-        }
-
-        // Slow path: if anchor contains percent-encoding, try decoded version
-        if anchor.contains('%') {
-            let decoded = url_decode(anchor);
-            if decoded != anchor {
-                return self.lookup_anchor(&decoded, ignore_case);
-            }
-        }
-
-        false
+        fragment_matches(anchor, |candidate| self.lookup_anchor(candidate, ignore_case))
     }
 
     /// Every anchor name [`Self::has_anchor_with_case`] can match: heading
@@ -1386,38 +1494,26 @@ impl FileIndex {
     /// one line asking the same file for the same fragment are one entry
     /// however each of them spells the destination.
     pub fn add_cross_file_link(&mut self, link: CrossFileLinkIndex) {
-        let existing = self.cross_file_links.iter_mut().find(|existing| {
-            // A link in a comment is its own entry: it can never stand in for
-            // one the document renders, or be merged away by it.
-            (existing.origin == LinkOrigin::HtmlComment) == (link.origin == LinkOrigin::HtmlComment)
-                && existing.fragment == link.fragment
-                && existing.line == link.line
-                && strip_query_and_fragment(&existing.target_path) == strip_query_and_fragment(&link.target_path)
-        });
-        match existing {
-            // A message quotes the destination back, so the spelling that kept the
-            // query string is the one to keep, whichever rule recorded it first.
-            Some(existing) => {
-                if !existing.target_path.contains('?') && link.target_path.contains('?') {
-                    *existing = link;
-                }
-            }
+        let key = link.key(false);
+        match self.cross_file_links.iter_mut().find(|other| other.key(false) == key) {
+            Some(existing) if existing.prefers(&link) => *existing = link,
+            Some(_) => {}
             None => self.cross_file_links.push(link),
         }
     }
 
-    /// Add a root-relative link to the index (deduplicates by target_path, fragment, line)
+    /// Add a root-relative link to the index.
     pub fn add_root_relative_link(&mut self, link: CrossFileLinkIndex) {
-        // A link in a comment is its own entry, as in `add_cross_file_link`.
-        let is_duplicate = self.root_relative_links.iter().any(|existing| {
-            (existing.origin == LinkOrigin::HtmlComment) == (link.origin == LinkOrigin::HtmlComment)
-                && existing.target_path == link.target_path
-                && existing.fragment == link.fragment
-                && existing.line == link.line
-        });
-        if !is_duplicate {
+        let key = link.key(true);
+        if !self.root_relative_links.iter().any(|other| other.key(true) == key) {
             self.root_relative_links.push(link);
         }
+    }
+
+    /// Merge a rule's contribution without searching all prior links for each entry.
+    pub(crate) fn add_links(&mut self, links: ExtractedCrossFileLinks) {
+        merge_links(&mut self.cross_file_links, links.relative, false);
+        merge_links(&mut self.root_relative_links, links.root_relative, true);
     }
 
     /// Check if the content hash matches
@@ -1632,6 +1728,39 @@ mod tests {
             );
             assert_eq!(index.cross_file_links[0].target_path, "other.md?raw=true");
         }
+    }
+
+    #[test]
+    fn bulk_link_merge_keeps_first_positions_and_later_query_spellings() {
+        let link = |path: &str, column, origin| CrossFileLinkIndex {
+            target_path: path.into(),
+            fragment: "part".into(),
+            line: 2,
+            column,
+            origin,
+        };
+        let plain = link("a.md", 2, LinkOrigin::Body);
+        let other = link("b.md", 5, LinkOrigin::Body);
+        let comment = link("a.md", 9, LinkOrigin::HtmlComment);
+        let query = link("a.md?raw", 1, LinkOrigin::Body);
+        let mut index = FileIndex::new();
+        index.add_cross_file_link(plain.clone());
+        let batch = vec![
+            other.clone(),
+            comment.clone(),
+            query.clone(),
+            plain.clone(),
+            link("a.md?next", 11, LinkOrigin::Body),
+        ];
+        index.add_links(ExtractedCrossFileLinks {
+            relative: batch.clone(),
+            root_relative: batch,
+        });
+        assert_eq!(index.cross_file_links, [query.clone(), other.clone(), comment.clone()]);
+        assert_eq!(
+            index.root_relative_links,
+            [other, comment, query, plain, link("a.md?next", 11, LinkOrigin::Body)]
+        );
     }
 
     /// Links to two different files are two entries, so the deduplication above
@@ -2106,7 +2235,7 @@ mod tests {
         // Version 16 still contains the removed reference bookkeeping fields.
         // Use a valid payload so decoding alone cannot mask a reused version.
         let cache_file = temp_dir.join("workspace_index.bin");
-        for version in [16u32, 20, 999] {
+        for version in [16u32, 20, 21, 22, 24, 999] {
             WorkspaceIndex::new().save_to_cache(&temp_dir).unwrap();
             let mut data = fs::read(&cache_file).unwrap();
             data[4..8].copy_from_slice(&version.to_le_bytes());

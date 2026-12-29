@@ -143,24 +143,32 @@ impl MD064NoMultipleConsecutiveSpaces {
             line[..match_start].trim_start()
         };
 
-        // Unordered list markers: *, -, +
-        if before_text == "*" || before_text == "-" || before_text == "+" {
-            return true;
-        }
-
-        // Ordered list markers: digits followed by . or )
-        // Examples: "1.", "2)", "10.", "123)"
-        if before_text.len() >= 2 {
-            let last_char = before_text.chars().last().unwrap();
-            if last_char == '.' || last_char == ')' {
-                let prefix = &before_text[..before_text.len() - 1];
-                if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_digit()) {
-                    return true;
-                }
+        // The markers of every list item the line opens, outermost first: `-`,
+        // `1.` or `- -` and `1. -` for items nested on one line. The spaces
+        // after the last marker set where that item's content starts, which the
+        // item's continuation lines are aligned to, so removing one moves the
+        // content away from them. MD030 owns those spaces. A blockquote may open
+        // between two markers (`- > 1.`), with or without a space after its `>`.
+        let mut ends_with_marker = false;
+        for token in before_text.split_ascii_whitespace() {
+            let token = token.trim_start_matches('>');
+            ends_with_marker = Self::is_list_marker(token);
+            if !ends_with_marker && !token.is_empty() {
+                return false;
             }
         }
+        ends_with_marker
+    }
 
-        false
+    /// Whether `token` is a list marker: `*`, `-`, `+`, or one to nine digits
+    /// followed by `.` or `)`.
+    fn is_list_marker(token: &str) -> bool {
+        if matches!(token, "*" | "-" | "+") {
+            return true;
+        }
+        token
+            .strip_suffix(['.', ')'])
+            .is_some_and(|digits| (1..=9).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()))
     }
 
     /// Check if the match is immediately after a blockquote marker (handled by MD027)
@@ -512,6 +520,12 @@ impl Rule for MD064NoMultipleConsecutiveSpaces {
                     continue;
                 }
 
+                // The opening line of an HTML block that follows a quote or list
+                // marker is not skipped above, so that rules can read the marker.
+                if ctx.html_block_range_at(abs_byte_start).is_some() {
+                    continue;
+                }
+
                 // Inline HTML is raw: spaces in a comment or inside a tag (an
                 // attribute value like `title="a  b"`) are not prose to collapse.
                 if ctx.is_in_obsidian_comment(abs_byte_start)
@@ -764,6 +778,29 @@ mod tests {
     }
 
     #[test]
+    fn test_skip_html_block_on_a_marker_line() {
+        let rule = MD064NoMultipleConsecutiveSpaces::new();
+        for content in [
+            "> <pre>a  b</pre>\n",
+            "- <pre>a  b</pre>\n",
+            "1. > <pre>a  b\n   > c  d</pre>\n",
+            "> <div>a  b</div>\n",
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            let result = rule.check(&ctx).unwrap();
+            assert!(result.is_empty(), "{content:?}: {result:?}");
+            assert_eq!(rule.fix(&ctx).unwrap(), content);
+        }
+
+        // Text next to inline HTML opens no HTML block, and neither does the
+        // paragraph after one.
+        for content in ["> a  <b>b</b>\n", "> <pre>a  b</pre>\n>\n> c  d\n"] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            assert_eq!(rule.check(&ctx).unwrap().len(), 1, "{content:?}");
+        }
+    }
+
+    #[test]
     fn test_multiple_issues_one_line() {
         let rule = MD064NoMultipleConsecutiveSpaces::new();
 
@@ -947,6 +984,37 @@ Normal paragraph.
         let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
         let result = rule.check(&ctx).unwrap();
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_skip_spaces_after_nested_list_markers() {
+        let rule = MD064NoMultipleConsecutiveSpaces::new();
+
+        // The spaces after the inner marker of items nested on one line set the
+        // inner item's content column, which MD030 owns.
+        for content in [
+            "- -  foo\n\n         code\n",
+            "1. -  foo\n",
+            "- 1.  foo\n",
+            "* + -  foo\n",
+            "> - -  foo\n",
+            "- > 1.  foo\n  >\n  >         code\n",
+            "1. > -  foo\n",
+            "- >-  foo\n",
+            "> - > > *  foo\n",
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            let result = rule.check(&ctx).unwrap();
+            assert!(result.is_empty(), "{content:?}: {result:?}");
+            assert_eq!(rule.fix(&ctx).unwrap(), content);
+        }
+
+        // Spaces in the content after the markers are still flagged, and text
+        // before a dash is no marker.
+        for content in ["- -  foo  bar\n", "a -  foo\n", "- > -  foo  bar\n", "- > a -  foo\n"] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            assert_eq!(rule.check(&ctx).unwrap().len(), 1, "{content:?}");
+        }
     }
 
     #[test]

@@ -130,12 +130,24 @@ impl Fix {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy, Serialize, schemars::JsonSchema)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy, schemars::JsonSchema)]
+#[schemars(rename_all = "lowercase")]
 pub enum Severity {
     Error,
     Warning,
     Info,
+}
+
+/// Written as the text that `Deserialize` reads. A derived implementation writes a
+/// number in the formats that do not name what they hold, such as the workspace index.
+impl serde::Serialize for Severity {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match self {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+            Severity::Info => "info",
+        })
+    }
 }
 
 impl<'de> serde::Deserialize<'de> for Severity {
@@ -346,6 +358,13 @@ pub trait Rule: DynClone + Send + Sync {
         Some(toml::Table::new())
     }
 
+    /// The check that reports what is wrong with this rule's section of a config.
+    /// `None` for a rule without a typed section.
+    #[doc(hidden)]
+    fn config_check(&self) -> Option<crate::rule_config_serde::ConfigCheck> {
+        None
+    }
+
     /// Returns the rule name and a JSON Schema for its config section.
     ///
     /// This is what `rumdl.schema.json` publishes for `[MD###]`, so an editor can
@@ -527,6 +546,16 @@ mod tests {
 
         let serialized = serde_json::to_string(&error).unwrap();
         assert!(serialized.contains("\"severity\":\"error\""));
+    }
+
+    /// The workspace index is stored in a format that does not name what it holds.
+    #[test]
+    #[cfg(feature = "postcard")]
+    fn a_severity_is_read_back_from_the_workspace_index_format() {
+        for severity in [Severity::Error, Severity::Warning, Severity::Info] {
+            let stored = postcard::to_allocvec(&severity).unwrap();
+            assert_eq!(postcard::from_bytes::<Severity>(&stored).unwrap(), severity);
+        }
     }
 
     #[test]

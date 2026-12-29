@@ -409,6 +409,36 @@ impl MD073TocValidation {
         }
     }
 
+    /// One message for each number that the rule cannot use as written: it brings a
+    /// number outside the range of its option into the range.
+    fn number_problems(config: &crate::config::Config) -> Vec<String> {
+        const RANGES: [(&str, i64, Option<i64>); 4] = [
+            ("required-over-lines", 0, None),
+            ("indent", 0, None),
+            ("min-level", 1, Some(6)),
+            ("max-level", 1, Some(6)),
+        ];
+        let Some(section) = config.rules.get("MD073") else {
+            return Vec::new();
+        };
+        RANGES
+            .into_iter()
+            .filter_map(|(option, min, max)| {
+                let number = section.values.get(option)?.as_integer()?;
+                if number >= min && max.is_none_or(|max| number <= max) {
+                    return None;
+                }
+                let shown = if config.withholds_rule_value("MD073", option) {
+                    crate::config::WITHHELD.to_string()
+                } else {
+                    number.to_string()
+                };
+                let expected = max.map_or_else(|| format!("{min} or more"), |max| format!("{min} to {max}"));
+                Some(format!("Invalid {option} for MD073: {shown} (expected {expected})"))
+            })
+            .collect()
+    }
+
     /// Returns the effective TOC indent and the rule supplying it.
     pub fn effective_indent(config: &crate::config::Config) -> (i64, Option<&'static str>) {
         for name in ["MD073", "MD007"] {
@@ -1172,6 +1202,10 @@ impl Rule for MD073TocValidation {
         // Writing an explicit indent disables inheritance from MD007.
         section.as_table_mut()?.remove("indent");
         Some((name, section))
+    }
+
+    fn config_check(&self) -> Option<crate::rule_config_serde::ConfigCheck> {
+        Some(Self::number_problems)
     }
 
     fn config_json_schema(&self) -> Option<(String, serde_json::Value)> {

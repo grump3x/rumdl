@@ -540,19 +540,10 @@ impl MD057ExistingRelativeLinks {
     }
 
     pub fn from_config_struct(config: MD057Config) -> Self {
-        Self::build(config, false)
-    }
-
-    /// The shared constructor. `values_withheld` says whether a message about
-    /// `ignore-patterns` may quote a pattern. See
-    /// [`crate::rule_config_serde::compile_config_regex`].
-    fn build(config: MD057Config, values_withheld: bool) -> Self {
         let ignore_patterns = config
             .ignore_patterns
             .iter()
-            .filter_map(|pattern| {
-                crate::rule_config_serde::compile_config_regex(pattern, "MD057", "ignore-patterns", values_withheld)
-            })
+            .filter_map(|pattern| Regex::new(pattern).ok())
             .collect();
         Self {
             base_path: Arc::new(Mutex::new(None)),
@@ -1992,7 +1983,7 @@ impl Rule for MD057ExistingRelativeLinks {
         // The flavor is deliberately not captured here: Obsidian attachment-folder
         // detection reads `ctx.flavor`, which resolves per file, so a rule built
         // once for a workspace still honors a per-file flavor override.
-        Box::new(Self::build(rule_config, config.withheld_rule_values.contains("MD057")))
+        Box::new(Self::from_config_struct(rule_config))
     }
 
     #[cfg(feature = "blake3")]
@@ -2017,17 +2008,8 @@ impl Rule for MD057ExistingRelativeLinks {
     fn contribute_to_index(&self, ctx: &crate::lint_context::LintContext, index: &mut FileIndex) {
         contribute_link_targets(ctx, index);
 
-        // Use the shared utility for cross-file link extraction
-        // This ensures consistent position tracking between CLI and LSP
-        let links = extract_cross_file_links(ctx);
-        for link in links.relative {
-            index.add_cross_file_link(link);
-        }
-        // Root-relative links are not linted, but indexing them keeps the cached
-        // index complete so the LSP can resolve them for find-references.
-        for link in links.root_relative {
-            index.add_root_relative_link(link);
-        }
+        // Include root-relative links for LSP navigation through the cached index.
+        index.add_links(extract_cross_file_links(ctx));
     }
 
     fn cross_file_check(
@@ -3237,8 +3219,6 @@ Some more text with `inline code [Link](yet-another-missing.md) embedded`.
 
     #[test]
     fn test_email_addresses_skipped() {
-        // Test that email addresses without mailto: are skipped
-        // These are clearly not file links (the @ symbol is definitive)
         let temp_dir = tempdir().unwrap();
         let base_path = temp_dir.path();
 
@@ -3264,28 +3244,28 @@ Some more text with `inline code [Link](yet-another-missing.md) embedded`.
 
     #[test]
     fn test_email_addresses_vs_file_paths() {
-        // Test that email addresses (anything with @) are skipped
-        // Note: File paths with @ are extremely rare, so we treat anything with @ as an email
         let temp_dir = tempdir().unwrap();
         let base_path = temp_dir.path();
-
-        let content = r#"
-# Test Document
-
-[Email](user@example.com)  <!-- Should be skipped (email) -->
-[Email2](steering@kubernetes.io)  <!-- Should be skipped (email) -->
-[Email3](user@file.md)  <!-- Should be skipped (has @, treated as email) -->
+        std::fs::create_dir(base_path.join("images")).unwrap();
+        std::fs::write(base_path.join("images/icon@2x.png"), b"icon").unwrap();
+        let content = r#"[Email](user@example.com)
+[Email with a query](user@example.com?ref=foo/bar)
+[Ambiguous](user@file.md)
+[Repository](git@example.com:org/repo.git)
+[Alias](@assets/images/icon.png)
+![Existing](images/icon@2x.png)
+![Missing](images/missing@2x.png)
+[Guide](./guide@v2.md)
+[Query](file.md?to=user@example.com)
+[Encoded](images%2Fmissing@2x.png)
+[Store](store\icon@2x.png)
 "#;
-
         let rule = MD057ExistingRelativeLinks::new().with_path(base_path);
         let ctx = crate::lint_context::LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
-        let result = rule.check(&ctx).unwrap();
-
-        // All should be skipped - anything with @ is treated as an email
-        assert!(
-            result.is_empty(),
-            "All email addresses should be skipped. Got: {result:?}"
-        );
+        let warnings = rule.check(&ctx).unwrap();
+        let mut lines = warnings.iter().map(|w| w.line).collect::<Vec<_>>();
+        lines.sort_unstable();
+        assert_eq!(lines, [7, 8, 9, 10, 11], "{warnings:?}");
     }
 
     #[test]

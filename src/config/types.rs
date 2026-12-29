@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use super::flavor::{MarkdownFlavor, normalize_key};
+use super::flavor::{DollarMath, MarkdownFlavor, normalize_key};
 
 /// Represents a rule-specific configuration
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, schemars::JsonSchema)]
@@ -28,7 +28,7 @@ impl RuleConfig {
     /// Set an option, replacing any equivalent spelling already configured.
     /// Unknown keys are stored verbatim; callers choose their normalization.
     pub(crate) fn set_option(&mut self, rule: &str, key: &str, value: toml::Value) {
-        let registry = super::registry::default_registry();
+        let registry = super::registry::validation_registry();
         let canonical = registry.canonical_config_key(rule, key);
         if let Some(canonical) = canonical {
             self.values
@@ -113,23 +113,17 @@ pub struct Config {
     #[serde(flatten)]
     pub rules: BTreeMap<String, RuleConfig>,
 
-    /// Rules holding at least one option value that came from a config file
-    /// whose contents may not be quoted back (an `extends` target, whose path
-    /// is arbitrary and whose text the extending project need not be able to
+    /// The options of each rule whose value came from a config file whose
+    /// contents may not be quoted back (an `extends` target, whose path is
+    /// arbitrary and whose text the extending project need not be able to
     /// read). The values apply as written; only a message about one has to
-    /// leave it out.
-    ///
-    /// Granularity is the rule section, because that is what a rule's options
-    /// are deserialized as: an error names one value but not which key it came
-    /// from, so a section mixing an extended value with a directly named one
-    /// withholds both. Erring that way keeps a message from carrying text the
-    /// project never wrote.
+    /// leave it out. See [`Self::withholds_rule_value`].
     ///
     /// Provenance rather than configuration, so it stays out of the serialized
     /// form and the JSON schema.
     #[serde(skip)]
     #[schemars(skip)]
-    pub withheld_rule_values: std::collections::BTreeSet<String>,
+    pub withheld_rule_values: BTreeMap<String, std::collections::BTreeSet<String>>,
 
     /// Project root directory, used for resolving relative paths in per-file-ignores
     #[serde(skip)]
@@ -589,7 +583,7 @@ impl Config {
     /// The invariant lets every consumer (`rules::filter_rules`, the LSP,
     /// WASM, fix coordinator, per-file-ignore lookups) match against
     /// `Rule::name()` with simple string equality. Mutation boundaries
-    /// (`From<SourcedConfig> for Config`, LSP `apply_lsp_settings_*`, WASM
+    /// (`From<SourcedConfig> for Config`, LSP `merge_lsp_settings`, WASM
     /// `to_config_with_warnings`) call this before handing the `Config` to
     /// the linting pipeline.
     ///
@@ -601,6 +595,21 @@ impl Config {
         for rules in self.per_file_ignores.values_mut() {
             canonicalize_rule_list_in_place(rules);
         }
+    }
+
+    /// Whether a message about `option` of `rule` has to leave its value out.
+    ///
+    /// A section can set an option under another spelling. Such an option is not
+    /// found by its name, so anything withheld in the section withholds it too:
+    /// a message must not carry text that the project never wrote.
+    pub fn withholds_rule_value(&self, rule: &str, option: &str) -> bool {
+        self.withheld_rule_values.get(rule).is_some_and(|withheld| {
+            withheld.contains(option)
+                || !self
+                    .rules
+                    .get(rule)
+                    .is_some_and(|section| section.values.contains_key(option))
+        })
     }
 
     /// Merge inline configuration overrides into a copy of this config
@@ -619,30 +628,41 @@ impl Config {
         let mut merged = self.clone();
 
         for (rule_name, json_override) in overrides {
-            // Get or create the rule config entry
-            let rule_config = merged.rules.entry(rule_name.clone()).or_default();
-            // The values that the document writes, keyed as the rule's config keys them.
-            let mut written = RuleConfig::default();
-
-            // Merge JSON values into the rule's config
-            if let Some(obj) = json_override.as_object() {
-                for (key, value) in obj {
-                    if let Some(toml_value) = json_to_toml(value) {
-                        let key = key.replace('_', "-");
-                        written.set_option(rule_name, &key, toml_value.clone());
-                        rule_config.set_option(rule_name, &key, toml_value);
-                    }
-                }
-            }
-
-            // A section that holds only values the document writes holds no
-            // value from an `extends` target, so a message can quote it.
-            if rule_config.values.keys().all(|key| written.values.contains_key(key)) {
-                merged.withheld_rule_values.remove(rule_name);
+            // These two are no options of the rule itself. A severity has its own
+            // field, and `enabled` counts among the disable comments.
+            let options = json_override
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(key, _)| !matches!(key.as_str(), "severity" | "enabled"));
+            merged.set_own_options(
+                rule_name,
+                options.filter_map(|(key, value)| Some((key.replace('_', "-"), json_to_toml(value)?))),
+            );
+            if let Some(severity) = inline_config.rule_severity(rule_name) {
+                merged.rules.entry(rule_name.clone()).or_default().severity = Some(severity);
             }
         }
 
         merged
+    }
+
+    /// Set options of `rule` that the document or the editor's settings hold. A
+    /// message can quote them, whatever they replace.
+    pub(crate) fn set_own_options(&mut self, rule: &str, options: impl IntoIterator<Item = (String, toml::Value)>) {
+        let section = self.rules.entry(rule.to_string()).or_default();
+        // The same options on their own, under the keys that the section has them by.
+        let mut own = RuleConfig::default();
+        for (key, value) in options {
+            own.set_option(rule, &key, value.clone());
+            section.set_option(rule, &key, value);
+        }
+        if let Some(withheld) = self.withheld_rule_values.get_mut(rule) {
+            withheld.retain(|option| !own.values.contains_key(option));
+            if withheld.is_empty() {
+                self.withheld_rule_values.remove(rule);
+            }
+        }
     }
 }
 
@@ -815,7 +835,7 @@ impl PerFileIgnoreCache {
                     .map(|rule| super::registry::resolve_rule_name(rule))
                     .collect();
                 if rules_list.iter().any(|rule| rule.eq_ignore_ascii_case(ALL_RULES)) {
-                    names.extend(super::registry::default_registry().rule_names());
+                    names.extend(super::registry::validation_registry().rule_names());
                     names.push(ALL_RULES.to_string());
                 }
                 rules.push(names);
@@ -917,6 +937,12 @@ pub struct GlobalConfig {
     #[serde(default)]
     pub flavor: MarkdownFlavor,
 
+    /// How `$...$` inline math is recognized where a rule must keep a math span unbroken
+    /// (for example MD013 reflow): `any-pair-of-dollar-signs`, `pandoc` or `arithmatex`.
+    /// When unset, every flavor uses `any-pair-of-dollar-signs`, the long-standing behavior.
+    #[serde(default, alias = "dollar_math", skip_serializing_if = "Option::is_none")]
+    pub dollar_math: Option<DollarMath>,
+
     /// \[DEPRECATED\] Whether to enforce exclude patterns for explicitly passed paths.
     /// This option is deprecated as of v0.0.156 and has no effect.
     /// Exclude patterns are now always respected, even for explicitly provided files.
@@ -993,6 +1019,7 @@ impl Default for GlobalConfig {
             fixable: Vec::new(),
             unfixable: Vec::new(),
             flavor: MarkdownFlavor::default(),
+            dollar_math: None,
             force_exclude: false,
             cache_dir: None,
             cache: true,
@@ -1067,6 +1094,36 @@ pub const MARKDOWNLINT_CONFIG_FILES: &[&str] = &[
     "markdownlint.yaml",
     "markdownlint.yml",
 ];
+
+/// What a config file holds, as far as its name tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigFileKind {
+    /// rumdl's settings as TOML, which is what any name stands for that no other kind claims.
+    Toml,
+    /// JSON with rumdl's settings when it has a `global` table, else with markdownlint's.
+    Json,
+    /// The settings of markdownlint.
+    Markdownlint,
+}
+
+impl ConfigFileKind {
+    /// The kind of file that rumdl takes `path` for when it is named as its config.
+    pub fn of(path: &Path) -> Self {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let name = name.to_ascii_lowercase();
+        if MARKDOWNLINT_CONFIG_FILES.contains(&&*name) {
+            return Self::Markdownlint;
+        }
+        let has_extension = |extensions: &[&str]| extensions.iter().any(|extension| name.ends_with(extension));
+        if has_extension(&[".json", ".jsonc"]) {
+            Self::Json
+        } else if has_extension(&[".yaml", ".yml"]) {
+            Self::Markdownlint
+        } else {
+            Self::Toml
+        }
+    }
+}
 
 /// Create a default configuration file at the specified path
 pub fn create_default_config(path: &str) -> Result<(), ConfigError> {
@@ -1489,7 +1546,7 @@ pub fn get_rule_config_value<T: serde::de::DeserializeOwned>(config: &Config, ru
 
     let rule_config = config.rules.get(&norm_rule_name)?;
 
-    if let Some(canonical) = super::registry::default_registry().canonical_config_key(&norm_rule_name, key)
+    if let Some(canonical) = super::registry::validation_registry().canonical_config_key(&norm_rule_name, key)
         && let Some(value) = rule_config.values.get(canonical)
         && let Ok(result) = T::deserialize(value.clone())
     {

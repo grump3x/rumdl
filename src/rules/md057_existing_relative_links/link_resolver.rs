@@ -39,9 +39,14 @@ pub(crate) fn is_external_url(url: &str) -> bool {
         return true;
     }
 
-    // Simple check: if URL contains @, it's almost certainly an email address
-    // File paths with @ are extremely rare, so this is a safe heuristic
-    if url.contains('@') {
+    let path = MD057ExistingRelativeLinks::strip_query_and_fragment(url);
+    let has_separator = |part: &str| {
+        part.contains(['/', '\\']) || (part.contains('%') && super::url_decode(part).contains(['/', '\\']))
+    };
+    // A repository address can include a remote path after the host,
+    // as in `git@example.org:org/project.git`.
+    let address = path.split_once(':').map_or(path, |(prefix, _)| prefix);
+    if address.contains('@') && !has_separator(address) {
         return true;
     }
 
@@ -54,7 +59,7 @@ pub(crate) fn is_external_url(url: &str) -> bool {
     // Require the absence of a path separator so a relative file reference
     // that merely ends in ".com" (e.g. "../../vendor.com") is still
     // validated rather than assumed to be a bare domain.
-    if !url.contains('/') && url.ends_with(".com") {
+    if path.ends_with(".com") && !has_separator(path) {
         return true;
     }
 
@@ -294,6 +299,41 @@ mod tests {
         assert_eq!(
             relative_to_roots(&root).resolve(&source, "/specs/batchonly.md", Some(&policy)),
             LinkResolution::Target(batch_only, TargetOrigin::Supplied)
+        );
+    }
+
+    #[test]
+    fn is_external_url_leaves_path_shaped_destinations_with_at_for_validation() {
+        assert!(!is_external_url("../../assets/logo@2x.png"));
+        assert!(!is_external_url("./assets/logo@2x.png"));
+        assert!(!is_external_url("/img/logo@2x.png"));
+    }
+
+    #[test]
+    fn only_the_path_determines_whether_a_link_is_a_bare_address() {
+        assert!(is_external_url("example.com?next=images/"));
+        assert!(is_external_url("user@example.org#part/1"));
+        assert!(!is_external_url("file.md?to=user@example.com"));
+        assert!(!is_external_url("file.md#user@example.com"));
+        assert!(!is_external_url("vendor%2Ftool.com"));
+        assert!(!is_external_url(r"vendor\tool.com"));
+    }
+
+    #[test]
+    fn is_external_url_keeps_emails_aliases_and_protocols_external() {
+        assert!(is_external_url("user@example.com"));
+        assert!(is_external_url("@/components/Button.vue"));
+        assert!(is_external_url("~/assets/logo@2x.png"));
+        assert!(is_external_url("https://example.com"));
+    }
+
+    #[test]
+    fn a_missing_relative_destination_with_at_is_not_unchecked() {
+        assert_eq!(
+            LinkResolver::default()
+                .for_document(Path::new("docs/readme.md"))
+                .resolve("./assets/logo@2x.png", None),
+            LinkResolution::Missing
         );
     }
 }

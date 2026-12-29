@@ -22,7 +22,7 @@ pub(crate) struct DocumentAnchors {
     pub attributes: Vec<Range<usize>>,
     /// Material setting anchors are indexed, but are not local HTML targets.
     pub settings: Vec<Range<usize>>,
-    heading_lines: Vec<usize>,
+    pub heading_lines: Vec<usize>,
     styles: [OnceLock<Vec<HeadingAnchor>>; 5],
 }
 
@@ -104,7 +104,7 @@ impl DocumentAnchors {
                 .iter()
                 .map(|&line| {
                     let parsed = ctx.heading_on_line(line).expect("recorded heading");
-                    let fragment = style.heading_fragment(&parsed, ctx.content);
+                    let fragment = style.heading_fragment(&parsed, ctx);
                     let (primary, alias) = if style == AnchorStyle::Forgejo {
                         let primary = forgejo::unique_fragment(fragment, &mut counts);
                         let alias = format!("user-content-{primary}");

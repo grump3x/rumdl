@@ -286,7 +286,7 @@ Multi-arch images (amd64, arm64) are published to the GitHub Container Registry 
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/rvben/rumdl:latest check .
 
 # Pin a specific version
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/rvben/rumdl:0.3.0 check .
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/rvben/rumdl:0.4.4 check .
 ```
 
 The image runs as a non-root user by default, so it never writes root-owned files into your project.
@@ -881,7 +881,7 @@ rumdl init --pyproject
 rumdl import .markdownlint.json
 
 # Convert markdownlint config to JSON format
-rumdl import --format json .markdownlint.yaml --output rumdl-config.json
+rumdl import .markdownlint.yaml --output rumdl-config.json
 
 # Preview conversion without writing file
 rumdl import --dry-run .markdownlint.json
@@ -1091,7 +1091,7 @@ This means you can place a `.markdownlint.yaml` at your project root and run rum
 rumdl import .markdownlint.json
 
 # Convert to JSON format
-rumdl import --format json .markdownlint.yaml --output config.json
+rumdl import .markdownlint.yaml --output config.json
 
 # Preview conversion
 rumdl import --dry-run .markdownlint.json

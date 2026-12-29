@@ -292,16 +292,28 @@ rumdl import .markdownlint.json      # Import from markdownlint config
 rumdl import .markdownlint.jsonc     # JSONC comments are supported
 rumdl import .markdownlint.yaml      # YAML also works
 rumdl import --dry-run .markdownlint.json
-rumdl import --format json .markdownlint.yaml --output rumdl-config.json
+rumdl import .markdownlint.yaml --output rumdl-config.json
 ```
+
+A setting that cannot be converted is left out and reported as a `[config warning]`
+on stderr. That includes `ignores` in a markdownlint-cli2 file: add an
+[`exclude`](../global-settings.md#exclude) list for those files.
+
+rumdl does not look for a JSON file by itself. Name it with
+`--config rumdl-config.json`, or import to `.rumdl.toml` instead.
 
 **Options:**
 
-| Option            | Description                               |
-| ----------------- | ----------------------------------------- |
-| `--dry-run`       | Show the converted config without writing |
-| `--format <FMT>`  | Output format: `toml` or `json`           |
-| `--output <PATH>` | Output file path (default: `.rumdl.toml`) |
+| Option            | Description                                                                             |
+| ----------------- | --------------------------------------------------------------------------------------- |
+| `--dry-run`       | Show the converted config without writing                                               |
+| `--format <FMT>`  | Output format: `toml` or `json` (default: the one that rumdl reads the output file as)  |
+| `--output <PATH>` | Output file path (default: `.rumdl.toml`, or `rumdl-config.json` with `--format json`)  |
+
+The name of the output file decides its format: JSON for `.json` and `.jsonc`, and TOML
+for anything else. An import stops with an error when rumdl could not read the file
+back. That is so for a `--format` that contradicts the name, for `.yaml` and `.yml`
+files, and for the names that markdownlint uses.
 
 ### `rule [<RULE>]`
 
@@ -685,21 +697,25 @@ machine-readable format.
 | `azure`  | Azure Pipelines logging commands                   |
 | `pylint` | Pylint-compatible format                           |
 
+In `full` output, the location counts Unicode characters. The underline uses
+display widths and the source excerpt expands tabs to four-column stops. A
+finding spanning several lines is underlined to the end of its first line.
+
 **Example: `full` format output:**
 
 ```text
-MD013 Line length 95 exceeds 80 characters
- --> README.md:42:81
+MD034 URL without angle brackets or link formatting: 'https://example.com' [*]
+ --> README.md:3:4
    |
-42 | This is a long line that exceeds the configured maximum line length ...
-   |                                                                     ^^^
+ 3 | 参考 https://example.com
+   |      ^^^^^^^^^^^^^^^^^^^
    |
 ```
 
 **Example: `text` format output (default):**
 
 ```text
-README.md:42:81: [MD013] Line length 95 exceeds 80 characters
+README.md:3:4: [MD034] URL without angle brackets or link formatting: 'https://example.com' [*]
 ```
 
 ## Preflight formatting

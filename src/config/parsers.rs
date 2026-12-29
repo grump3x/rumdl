@@ -1,11 +1,12 @@
 use indexmap::IndexMap;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use toml_edit::DocumentMut;
 
-use super::flavor::{MarkdownFlavor, normalize_key, warn_comma_without_brace_in_pattern};
+use super::flavor::{MarkdownFlavor, comma_without_brace_warning, normalize_key};
 use super::source_tracking::{ConfigSource, SourcedConfigFragment, SourcedValue};
-use super::types::{ConfigError, ConfigOrigin, ConfigRef, WITHHELD};
+use super::types::{ConfigError, ConfigFileKind, ConfigOrigin, ConfigRef, WITHHELD};
 use super::validation::to_relative_display_path;
 
 /// Describe a TOML parse failure for a config file.
@@ -124,7 +125,7 @@ pub(super) fn parse_pyproject_toml(
     let file = Some(path.to_string());
 
     // Use the lazily-initialized default registry for alias resolution and schema validation
-    let registry = super::registry::default_registry();
+    let registry = super::registry::validation_registry();
 
     // Parse `extends` from [tool.rumdl] level
     if let Some(rumdl_config) = doc.get("tool").and_then(|t| t.get("rumdl"))
@@ -234,7 +235,9 @@ pub(super) fn parse_pyproject_toml(
         {
             let mut per_file_map = BTreeMap::new();
             for (pattern, rules_value) in per_file_table {
-                warn_comma_without_brace_in_pattern(pattern, display_path);
+                fragment
+                    .load_warnings
+                    .extend(comma_without_brace_warning(pattern, display_path));
                 if let Ok(rules) = Vec::<String>::deserialize(rules_value.clone()) {
                     let normalized_rules = rules
                         .into_iter()
@@ -520,13 +523,14 @@ fn per_file_type_warning(
     format!("Expected {expected} for {section} pattern '{pattern}' in {display_path}, found {found}")
 }
 
-fn severity_warning(rule: &str, value: Option<&str>, found: &str, display_path: ConfigRef<'_>) -> String {
+/// `subject` is what the severity is set for, such as `rule MD001`.
+pub(crate) fn severity_warning(subject: &str, value: Option<&str>, found: &str, display_path: ConfigRef<'_>) -> String {
     match value {
         Some(value) => {
             let value = display_path.quote(value);
-            format!("Invalid severity '{value}' for rule {rule} in {display_path}. Valid values: error, warning, info")
+            format!("Invalid severity '{value}' for {subject} in {display_path}. Valid values: error, warning, info")
         }
-        None => format!("Expected string for severity of rule {rule} in {display_path}, found {found}"),
+        None => format!("Expected string for severity of {subject} in {display_path}, found {found}"),
     }
 }
 
@@ -582,7 +586,7 @@ fn withhold_unknown_options<'k>(
     }
     // The same registry the validator consults, so the two agree on what counts
     // as recognized and no key is withheld that would never have been printed.
-    let Some(valid_keys) = super::registry::default_registry().config_keys_for(norm_rule_name) else {
+    let Some(valid_keys) = super::registry::validation_registry().config_keys_for(norm_rule_name) else {
         return BTreeSet::new();
     };
     let withheld: BTreeSet<String> = keys
@@ -706,13 +710,18 @@ fn withhold_unquotable_text(fragment: &mut SourcedConfigFragment, display_path: 
     // `reasn` in a `[[MD102.boundaries]]` table. Such a key is text out of this
     // file too. As in `withhold_unknown_options`, the key goes and one entry
     // keeps the validator's warning.
-    let registry = super::registry::default_registry();
+    let registry = super::registry::validation_registry();
     for (rule_name, rule) in &mut fragment.rules {
         let mut removed = false;
         for (key, value) in &mut rule.values {
-            let (Some(valid_keys), toml::Value::Array(tables)) =
-                (registry.table_array_keys_for(rule_name, key), &mut value.value)
+            let Some(tables) = value
+                .value
+                .as_array_mut()
+                .filter(|items| items.iter().any(toml::Value::is_table))
             else {
+                continue;
+            };
+            let Some(valid_keys) = registry.table_array_keys_for(rule_name, key) else {
                 continue;
             };
             for table in tables.iter_mut().filter_map(toml::Value::as_table_mut) {
@@ -763,7 +772,7 @@ fn apply_rule_table_toml(
         }
         // Resolve aliases before merging layers so a child can override the
         // same option using a different spelling without creating duplicate fields.
-        let norm_rk = super::registry::default_registry()
+        let norm_rk = super::registry::validation_registry()
             .canonical_config_key(norm_rule_name, rk)
             .unwrap_or(&norm_rk)
             .to_string();
@@ -777,7 +786,7 @@ fn apply_rule_table_toml(
                 }
             } else {
                 fragment.load_warnings.push(severity_warning(
-                    norm_rule_name,
+                    &format!("rule {norm_rule_name}"),
                     rv.as_str(),
                     rv.type_str(),
                     display_path,
@@ -859,6 +868,51 @@ fn parse_global_key(
     true
 }
 
+/// The settings in a JSON file with the layout of a `.rumdl.toml` file, which is what
+/// `rumdl import` and `rumdl config` write as JSON.
+///
+/// The `global` table tells such a file from a markdownlint config, which has no use for
+/// that key. The result is `None` for a markdownlint config and for anything else.
+pub(super) fn rumdl_json(path: &str, content: &str) -> Option<serde_json::Value> {
+    if ConfigFileKind::of(Path::new(path)) != ConfigFileKind::Json {
+        return None;
+    }
+    let json: serde_json::Value =
+        serde_json::from_str(&crate::markdownlint_config::strip_jsonc_comments(content)).ok()?;
+    json.get("global")?.is_object().then_some(json)
+}
+
+/// The text of a `.rumdl.toml` file with the settings that [`rumdl_json`] found.
+pub(super) fn rumdl_json_as_toml(mut json: serde_json::Value) -> Result<String, String> {
+    prepare_for_toml(&mut json, "")?;
+    toml::to_string(&json).map_err(|e| e.to_string())
+}
+
+/// Leaves out settings that are `null`, which is how JSON says that they are not set. Anything
+/// else that TOML cannot hold is an error that names the setting.
+fn prepare_for_toml(value: &mut serde_json::Value, setting: &str) -> Result<(), String> {
+    match value {
+        serde_json::Value::Object(table) => {
+            table.retain(|_, value| !value.is_null());
+            for (key, value) in table {
+                let setting = if setting.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{setting}.{key}")
+                };
+                prepare_for_toml(value, &setting)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Array(items) => items.iter_mut().try_for_each(|item| prepare_for_toml(item, setting)),
+        serde_json::Value::Null => Err(format!("'{setting}' contains null")),
+        serde_json::Value::Number(number) if number.is_u64() && !number.is_i64() => {
+            Err(format!("'{setting}' is a number that is too large"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Parses rumdl.toml / .rumdl.toml content.
 pub(super) fn parse_rumdl_toml(
     content: &str,
@@ -885,7 +939,7 @@ pub(super) fn parse_rumdl_toml(
     }
 
     // Use the lazily-initialized default registry for alias resolution and schema validation
-    let registry = super::registry::default_registry();
+    let registry = super::registry::validation_registry();
 
     // Handle top-level global keys (ruff-style shorthand).
     // These are parsed BEFORE [global] so that explicit [global] section values
@@ -942,7 +996,9 @@ pub(super) fn parse_rumdl_toml(
     {
         let mut per_file_map = BTreeMap::new();
         for (pattern, value_item) in per_file_table {
-            warn_comma_without_brace_in_pattern(pattern, display_path);
+            fragment
+                .load_warnings
+                .extend(comma_without_brace_warning(pattern, display_path));
             if let Some(toml_edit::Value::Array(formatted_array)) = value_item.as_value() {
                 let rules: Vec<String> = formatted_array
                     .iter()
@@ -1164,7 +1220,7 @@ fn apply_rule_table_toml_edit(
         }
         // Resolve aliases before merging layers so a child can override the
         // same option using a different spelling without creating duplicate fields.
-        let norm_rk = super::registry::default_registry()
+        let norm_rk = super::registry::validation_registry()
             .canonical_config_key(norm_rule_name, rk)
             .unwrap_or(&norm_rk)
             .to_string();
@@ -1182,7 +1238,7 @@ fn apply_rule_table_toml_edit(
                 }
             } else {
                 fragment.load_warnings.push(severity_warning(
-                    norm_rule_name,
+                    &format!("rule {norm_rule_name}"),
                     rv_item.as_str(),
                     rv_item.type_name(),
                     display_path,

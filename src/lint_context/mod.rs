@@ -42,7 +42,7 @@ mod tests;
 use crate::config::MarkdownFlavor;
 use crate::inline_config::InlineConfig;
 use crate::utils::code_block_utils::{CodeBlockDetail, CodeBlockUtils};
-use crate::utils::range_utils::byte_to_char_count;
+use crate::utils::range_utils::{byte_to_char_count, visual_column_at_byte};
 use crate::utils::shortcode_utils::MaskedBodies;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -396,6 +396,8 @@ pub struct LintContext<'a> {
     unresolved_images: Vec<ParsedImage<'a>>,            // Image reference candidates with no definition (literal text)
     broken_links: Vec<BrokenLinkInfo>,                  // Broken/undefined references
     footnote_definition_labels: Vec<String>,
+    /// The zero-based line that each definition in `footnote_definition_labels` starts on.
+    footnote_definition_starts: Vec<usize>,
     /// Disjoint outer definitions, in zero-based line coordinates.
     pub(crate) footnote_lines: Vec<std::ops::Range<usize>>,
     resolved_footnote_labels: OnceLock<HashSet<String>>,
@@ -422,6 +424,8 @@ pub struct LintContext<'a> {
     /// The byte range between the tags of each other `highlight` shortcode, sorted
     /// and without those inside another.
     highlight_spans: Vec<(usize, usize)>,
+    /// The template literals in the JavaScript of an MDX document, sorted.
+    template_literals: Vec<(usize, usize)>,
     code_spans_without_math_cache: OnceLock<Vec<(usize, usize)>>, // Lazy-loaded, empty unless the readings can differ
     pub list_blocks: Vec<ListBlock>,                              // Pre-parsed list blocks
     pub char_frequency: CharFrequency,                            // Character frequency analysis
@@ -432,6 +436,7 @@ pub struct LintContext<'a> {
     emphasis_spans_cache: OnceLock<Arc<Vec<EmphasisSpan>>>, // Lazy-loaded emphasis spans
     emphasis_by_end_cache: OnceLock<Vec<usize>>,            // Lazy-loaded indices of source_emphasis, by end offset
     bare_urls_cache: OnceLock<Arc<Vec<BareUrl>>>,           // Lazy-loaded bare URLs
+    jsx_list_items: OnceLock<Vec<JsxListItem>>,             // Lazy-loaded list items in JSX elements, by line
     has_mixed_list_nesting_cache: OnceLock<bool>, // Cached result for mixed ordered/unordered list nesting detection
     html_comment_ranges: Vec<crate::utils::skip_context::ByteRange>, // Pre-computed HTML comment ranges
     html_block_ranges: Vec<(usize, usize)>,       // Parser HTML blocks excluding opaque flavor regions
@@ -451,6 +456,7 @@ pub struct LintContext<'a> {
     citation_ranges: Vec<crate::utils::skip_context::ByteRange>, // Pre-computed Pandoc/Quarto citation ranges (@key, [@key])
     pandoc_div_ranges: Vec<crate::utils::skip_context::ByteRange>, // Pre-computed Pandoc/Quarto div block ranges (::: ... :::)
     colon_fence_details: Vec<CodeBlockDetail>, // Pre-computed Azure DevOps colon code fences (:::lang ... :::)
+    colon_fence_body_details: Vec<CodeBlockDetail>, // Blocks the parser found inside those fences
     inline_footnote_ranges: Vec<crate::utils::skip_context::ByteRange>, // Pre-computed Pandoc inline footnote ranges (^[...])
     pandoc_header_slugs: std::collections::HashSet<String>, // Pre-computed Pandoc implicit header reference slugs
     example_list_marker_ranges: Vec<crate::utils::skip_context::ByteRange>, // Pre-computed Pandoc example-list marker ranges (@) / (@label)
@@ -505,11 +511,12 @@ fn directive_spans<'s>(
     spans: &'s [(usize, usize)],
     comments: &'s [(usize, usize)],
     highlights: &'s [(usize, usize)],
+    template_literals: &'s [(usize, usize)],
 ) -> std::borrow::Cow<'s, [(usize, usize)]> {
-    if comments.is_empty() && highlights.is_empty() {
+    if comments.is_empty() && highlights.is_empty() && template_literals.is_empty() {
         std::borrow::Cow::Borrowed(spans)
     } else {
-        std::borrow::Cow::Owned([spans, comments, highlights].concat())
+        std::borrow::Cow::Owned([spans, comments, highlights, template_literals].concat())
     }
 }
 
@@ -517,6 +524,7 @@ pub(crate) fn directive_ranges(content: &str, flavor: MarkdownFlavor) -> CodeRan
     let (mut structure, _) = LintContext::prepare_native_structure(content, flavor, None, None, None);
     structure.inline_code_ranges.extend(structure.obsidian.comments);
     structure.inline_code_ranges.extend(structure.highlight_spans);
+    structure.inline_code_ranges.extend(structure.template_literals);
     CodeRanges {
         blocks: structure.code_blocks,
         spans: structure.inline_code_ranges,
@@ -611,9 +619,10 @@ impl<'a> LintContext<'a> {
             && !self.highlight_neighbors().has_footnote_reference(reference.byte_offset)
     }
 
-    /// Whether the line at `index` is code, and no footnote definition starts on it.
+    /// Whether the line at `index` is code, and no footnote definition starts on it. A
+    /// definition can hold code from its first line on.
     pub(crate) fn is_code_without_footnote_definition(&self, index: usize) -> bool {
-        self.lines[index].in_code_block && !self.highlight_neighbors().has_footnote_definition(index + 1)
+        self.lines[index].in_code_block && self.footnote_definition_starts.binary_search(&index).is_err()
     }
 
     /// Whether a row of `table` holds a `highlight` shortcode whose body spans
@@ -1148,7 +1157,7 @@ impl<'a> LintContext<'a> {
         profile_section!(
             "HTML blocks",
             profile,
-            heading_detection::detect_html_blocks(scanned, &mut lines)
+            heading_detection::detect_html_blocks(scanned, &mut lines, &html_blocks)
         );
 
         // Detect ESM import/export blocks in MDX files BEFORE heading detection
@@ -1162,7 +1171,7 @@ impl<'a> LintContext<'a> {
         profile_section!(
             "JSX block detection",
             profile,
-            flavor_detection::detect_jsx_blocks(scanned, &mut lines, flavor)
+            flavor_detection::detect_jsx_blocks(scanned, &mut lines, flavor, &code_span_ranges)
         );
 
         // Detect JSX expressions and MDX comments in MDX files
@@ -1247,15 +1256,18 @@ impl<'a> LintContext<'a> {
         // footnote continuation lines as indented code blocks.
 
         let mut footnote_definition_labels = Vec::new();
+        let mut footnote_definition_starts = Vec::new();
         let mut footnote_lines = Vec::new();
-        let footnote_code_blocks = profile_section!(
+        profile_section!(
             "Footnote definitions",
             profile,
             detect_footnote_definitions(
-                &footnote_input,
+                crate::utils::parser_options::MarkdownBody::new(&footnote_input, &line_offsets, front_matter_end),
+                flavor,
                 &mut lines,
                 &line_offsets,
                 &mut footnote_definition_labels,
+                &mut footnote_definition_starts,
                 &mut footnote_lines
             )
         );
@@ -1411,9 +1423,16 @@ impl<'a> LintContext<'a> {
             profile,
             flavor_detection::detect_azure_colon_fences(scanned, &mut lines, flavor)
         );
+        let mut colon_fence_body_details = Vec::new();
         if !colon_fence_details.is_empty() {
             code_blocks.extend(colon_fence_details.iter().map(|fence| (fence.start, fence.end)));
             code_blocks.sort_by_key(|&(start, _)| start);
+            // The parser reads the body as Markdown. A block it found there is text
+            // of the colon fence, not a block that a rule can report or rewrite.
+            footnote_definition_starts.retain(|&index| !in_details(&colon_fence_details, line_offsets[index]));
+            (colon_fence_body_details, code_block_details) = code_block_details
+                .into_iter()
+                .partition(|block| in_details(&colon_fence_details, block.start));
         }
 
         // Detect MyST colon directives (:::{name} ... :::) — these are structural
@@ -1424,6 +1443,20 @@ impl<'a> LintContext<'a> {
             profile,
             flavor_detection::detect_myst_colon_directives(scanned, &mut lines, flavor, &mut myst_target_exclusions)
         );
+        // A sample in one of these directives defines no footnote.
+        if !footnote_definition_starts.is_empty() && !myst_target_exclusions.is_empty() {
+            let mut opaque = myst_target_exclusions.clone();
+            opaque.sort_unstable();
+            let mut opaque = opaque.into_iter().peekable();
+            let mut opaque_end = 0;
+            footnote_definition_starts.retain(|&index| {
+                let offset = line_offsets[index];
+                while let Some((_, end)) = opaque.next_if(|&(start, _)| start <= offset) {
+                    opaque_end = opaque_end.max(end);
+                }
+                offset >= opaque_end
+            });
+        }
 
         // Detect MyST % comments
         let myst_comment_ranges = profile_section!(
@@ -1434,7 +1467,7 @@ impl<'a> LintContext<'a> {
 
         // Detect MyST backtick directives (```{name}) and clear in_code_block for
         // content-bearing directives so their body is linted as markdown.
-        profile_section!(
+        let myst_bodies = profile_section!(
             "MyST backtick directives",
             profile,
             flavor_detection::detect_myst_backtick_directives(
@@ -1443,9 +1476,11 @@ impl<'a> LintContext<'a> {
                 flavor,
                 &code_block_details,
                 &line_offsets,
-                &mut myst_target_exclusions
+                &mut myst_target_exclusions,
+                &mut footnote_definition_starts
             )
         );
+        footnote_definition_starts.sort_unstable();
 
         // Filter code_blocks to remove false positives from MyST content-bearing directives.
         // Same pattern as MkDocs admonition filtering.
@@ -1704,19 +1739,12 @@ impl<'a> LintContext<'a> {
         // The parser's HTML blocks are raw HTML wherever they sit. One opened after a
         // container marker (`> <div>`, `- <div>`) is not marked `in_html_block`, so
         // that the marker's line stays visible to the rules, and its lines are
-        // cleared here. The indented code of a footnote definition is cleared the
-        // same way, since the line flags no longer say it is code.
+        // cleared here.
         for range in &html_block_lines {
             for line in &mut lines[range.clone()] {
                 if !line.in_mkdocs_html_markdown {
                     line.is_horizontal_rule = false;
                 }
-            }
-        }
-        for &(start, end) in &footnote_code_blocks {
-            let spanned = line_computation::spanned_lines(&lines, start, end);
-            for line in &mut lines[spanned] {
-                line.is_horizontal_rule = false;
             }
         }
         // The MDX tree has no indented code, so a break it reads stands wherever
@@ -1741,14 +1769,18 @@ impl<'a> LintContext<'a> {
         // are only materialized if a caller requests the public CodeSpan view.
         let mut inline_code_ranges = code_span_ranges.clone();
 
-        // The document parser sees indented MkDocs bodies as code blocks
-        // and Markdown-enabled HTML or JSX components as raw HTML.
+        // The document parser sees indented MkDocs bodies and the bodies of fenced
+        // MyST directives as code blocks, and Markdown-enabled HTML or JSX
+        // components as raw HTML.
         let mut container_targets = Vec::new();
-        if flavor == MarkdownFlavor::MkDocs || (flavor == MarkdownFlavor::MDX && mdx_context.is_none()) {
+        if flavor == MarkdownFlavor::MkDocs
+            || (flavor == MarkdownFlavor::MDX && mdx_context.is_none())
+            || !myst_bodies.is_empty()
+        {
             let extra = profile_section!(
                 "Container inline syntax",
                 profile,
-                element_parsers::container_inlines(flavor, scanned, &lines, &code_span_ranges)
+                element_parsers::container_inlines(flavor, scanned, &lines, &myst_bodies, &code_span_ranges)
             );
             container_targets = extra.link_targets;
             if !extra.code_spans.is_empty() {
@@ -1781,10 +1813,18 @@ impl<'a> LintContext<'a> {
                     .is_some_and(|line| line.in_kramdown_extension_block)
             })
             .collect();
+        let template_literals = mdx_context
+            .as_ref()
+            .map_or_else(Vec::new, |mdx| mdx.template_literals(content));
         let inline_config = InlineConfig::from_content_with_code_blocks(
             content,
             &code_blocks,
-            &directive_spans(&inline_code_ranges, &obsidian_comment_ranges, &highlight_spans),
+            &directive_spans(
+                &inline_code_ranges,
+                &obsidian_comment_ranges,
+                &highlight_spans,
+                &template_literals,
+            ),
         );
         let code_spans_without_math_cache = OnceLock::new();
         let structure = NativePreparedStructure {
@@ -1793,6 +1833,7 @@ impl<'a> LintContext<'a> {
             line_offsets,
             code_blocks,
             code_block_details,
+            colon_fence_details,
             lines,
             list_blocks,
             html_block_lines,
@@ -1800,6 +1841,7 @@ impl<'a> LintContext<'a> {
             code_span_ranges,
             inline_config,
             highlight_spans,
+            template_literals,
             obsidian: ObsidianFenceInput {
                 masked: obsidian_fence_input,
                 comments: obsidian_comment_ranges,
@@ -1819,6 +1861,7 @@ impl<'a> LintContext<'a> {
                 line_offsets,
                 code_blocks,
                 code_block_details,
+                colon_fence_details,
                 mut lines,
                 list_blocks,
                 html_block_lines,
@@ -1826,6 +1869,7 @@ impl<'a> LintContext<'a> {
                 code_span_ranges,
                 inline_config,
                 highlight_spans,
+                template_literals,
                 obsidian:
                     ObsidianFenceInput {
                         comments: obsidian_comment_ranges,
@@ -2299,6 +2343,7 @@ impl<'a> LintContext<'a> {
                 highlight_breaks,
                 highlight_neighbors: OnceLock::new(),
                 highlight_spans,
+                template_literals,
                 native_list_spacing_plan: OnceLock::new(),
 
                 list_guard_parse: OnceLock::new(),
@@ -2319,6 +2364,9 @@ impl<'a> LintContext<'a> {
                 list_start_values,
                 definition_lists,
                 colon_definition_lines,
+                jsx_list_items: mdx_context
+                    .as_ref()
+                    .map_or_else(OnceLock::new, |mdx| mdx.jsx_list_items(content, &lines).into()),
                 mdx_ordered_lists: mdx_context.as_ref().map(|mdx| mdx.ordered_lists(content, &lines)),
                 commonmark_ordered_lists_cache: OnceLock::new(),
                 lines,
@@ -2337,6 +2385,7 @@ impl<'a> LintContext<'a> {
                 footnote_refs,
                 reference_defs,
                 footnote_definition_labels,
+                footnote_definition_starts,
                 footnote_lines,
                 resolved_footnote_labels: OnceLock::new(),
                 reference_defs_map: OnceLock::new(),
@@ -2386,6 +2435,7 @@ impl<'a> LintContext<'a> {
                 citation_ranges,
                 pandoc_div_ranges,
                 colon_fence_details,
+                colon_fence_body_details,
                 inline_footnote_ranges,
                 pandoc_header_slugs,
                 example_list_marker_ranges,
@@ -2515,6 +2565,7 @@ impl<'a> LintContext<'a> {
             self.inline_code_ranges(),
             &self.obsidian_comment_ranges,
             &self.highlight_spans,
+            &self.template_literals,
         )
     }
 
@@ -2524,6 +2575,20 @@ impl<'a> LintContext<'a> {
     /// flavors.
     pub fn colon_fence_details(&self) -> &[CodeBlockDetail] {
         &self.colon_fence_details
+    }
+
+    /// Code blocks the CommonMark parser found inside an Azure DevOps colon code
+    /// fence. They are text of that fence, so `code_block_details` leaves them out.
+    /// For a reader that needs them anyway: their info strings name the language of
+    /// the lines they cover, and an editor renders them as code blocks.
+    pub(crate) fn colon_fence_body_details(&self) -> &[CodeBlockDetail] {
+        &self.colon_fence_body_details
+    }
+
+    /// Whether a byte position is on a line of an Azure DevOps colon code fence,
+    /// its `:::` lines included.
+    pub(crate) fn is_in_colon_fence(&self, pos: usize) -> bool {
+        in_details(&self.colon_fence_details, pos)
     }
 
     /// Get pre-split content lines, avoiding repeated `content.lines().collect()` allocations.
@@ -2565,6 +2630,7 @@ impl<'a> LintContext<'a> {
         let fenced = self
             .code_block_details
             .iter()
+            .chain(&self.colon_fence_details)
             .filter(|block| block.is_fenced)
             .flat_map(|block| {
                 self.line_number_at_offset(block.start)..self.line_number_at_offset(block.end.saturating_sub(1))
@@ -3472,8 +3538,8 @@ impl<'a> LintContext<'a> {
 
     /// Whether the 0-indexed line belongs to an HTML block, which makes it HTML
     /// rather than paragraph text. Unlike [`LineInfo::in_html_block`], this
-    /// holds for comments and for a block opened after a list marker, such as
-    /// the lines of `- <div>` and those continuing it inside the item.
+    /// holds for comments and for the opening line of a block opened after a
+    /// list marker, such as `- <div>`, as well as the lines continuing it.
     pub fn line_holds_html_block(&self, line_idx: usize) -> bool {
         self.native_list_source().line_holds_html_block(line_idx)
     }
@@ -4071,49 +4137,86 @@ impl<'a> LintContext<'a> {
     /// without JSX, or one whose list starts outside the element.
     #[must_use]
     pub fn jsx_list_root(&self, line_num: usize) -> Option<usize> {
+        self.jsx_list_item(line_num).map(|item| item.root)
+    }
+
+    /// The list item on `line_num` (1-indexed) in the content of a JSX element.
+    pub(crate) fn jsx_list_item(&self, line_num: usize) -> Option<&JsxListItem> {
+        let items = self.jsx_list_items.get_or_init(|| self.compute_jsx_list_items());
+        let at = items.binary_search_by_key(&line_num, |item| item.line).ok()?;
+        Some(&items[at])
+    }
+
+    /// Whether the line at `line_idx` (0-indexed) holds JSX tags or an expression
+    /// that stand apart from text. Without an MDX parse, only a tag that opens an
+    /// element is known, from the line below it.
+    pub(crate) fn is_jsx_flow_line(&self, line_idx: usize) -> bool {
+        let depth = |info: &LineInfo| info.jsx_element.map_or(0, |element| element.depth);
+        self.lines.get(line_idx).is_some_and(|line| {
+            line.is_mdx_flow
+                || self
+                    .lines
+                    .get(line_idx + 1)
+                    .is_some_and(|next| depth(next) > depth(line))
+        })
+    }
+
+    /// The items of [`Self::jsx_list_item`] without an MDX parse: which items form
+    /// a list is read from the list blocks and the columns of the lines between them.
+    fn compute_jsx_list_items(&self) -> Vec<JsxListItem> {
         if !self.flavor.supports_jsx() {
-            return None;
+            return Vec::new();
         }
-        // An item is in the content of a JSX element when the element opened on
-        // an earlier line; an inline element on the item's own line does not count.
-        let in_content = |line: usize| {
-            // A quote that starts in the first column wraps the component, so its
-            // items are measured after the `> ` prefix like any other; a quote
-            // indented with the component is content of the component instead.
-            let jsx = |n: usize, quote_allowed: bool| {
-                n >= 1
-                    && self.lines.get(n - 1).is_some_and(|info| {
-                        info.in_jsx_block
-                            && (quote_allowed || info.blockquote.as_ref().is_none_or(|quote| quote.marker_column == 0))
-                    })
-            };
-            // The line above may be a quoted line: a list starts right after it.
-            jsx(line, false) && jsx(line - 1, true)
-        };
-        let block = self.list_blocks.get(
-            self.list_blocks
-                .partition_point(|block| block.start_line <= line_num)
-                .checked_sub(1)?,
-        )?;
-        let at = block.item_lines.binary_search(&line_num).ok()?;
-        if !in_content(line_num) {
-            return None;
-        }
-        // A tag line that opens or closes an element between two items puts them
-        // in different elements; a self-closing tag leaves them in the same one.
-        let separated = |from: usize, to: usize| {
-            self.lines[from..to - 1]
-                .iter()
-                .any(|info| info.is_mdx_flow && !info.content(self.content).trim_end().ends_with("/>"))
-        };
-        let mut root = line_num;
-        for &prev in block.item_lines[..at].iter().rev() {
-            if !in_content(prev) || separated(prev, root) {
-                break;
+        let mut items = Vec::new();
+        for block in &self.list_blocks {
+            // Each element holds lists of its own: the first item of the list open
+            // in it, and the column where the content of its last item starts.
+            let mut open_lists: HashMap<types::JsxElement, (usize, usize)> = HashMap::new();
+            let mut next_line = block.start_line;
+            for &line in &block.item_lines {
+                let Some(info) = self.lines.get(line.wrapping_sub(1)) else {
+                    continue;
+                };
+                // A tag or a line after a blank one that stands left of that column is
+                // not in the item, so it ends the list.
+                for between_idx in next_line.wrapping_sub(1)..line - 1 {
+                    let Some(between) = self.lines.get(between_idx) else {
+                        continue;
+                    };
+                    let starts_block =
+                        (between_idx > 0 && self.lines[between_idx - 1].is_blank) || self.is_jsx_flow_line(between_idx);
+                    if starts_block
+                        && !between.is_blank
+                        && let Some(element) = between.jsx_element
+                        && let Some(&(_, content_column)) = open_lists.get(&element)
+                    {
+                        let text = between.content(self.content);
+                        let block = text.trim_start_matches([' ', '\t', '>']);
+                        if visual_column_at_byte(text, text.len() - block.len()) < content_column {
+                            open_lists.remove(&element);
+                        }
+                    }
+                }
+                next_line = line + 1;
+                if let (Some(element), Some(item)) = (info.list_element(), &info.list_item) {
+                    let column = |at| visual_column_at_byte(info.content(self.content), at);
+                    let content = column(item.content_column);
+                    let list = open_lists.entry(element).or_insert((line, content));
+                    // An item that is not nested in the last one is its sibling.
+                    let nested = column(item.marker_column) >= list.1;
+                    if !nested {
+                        list.1 = content;
+                    }
+                    items.push(JsxListItem {
+                        line,
+                        root: list.0,
+                        nested,
+                    });
+                }
             }
-            root = prev;
         }
-        Some(root)
+        items.sort_unstable_by_key(|item| item.line);
+        items
     }
 
     /// The width of the quote prefix (`> `) that a list item line carries when
@@ -4381,6 +4484,12 @@ impl DefinitionListLines {
     }
 }
 
+/// Whether `pos` lies in one of `details`, which are sorted and disjoint.
+fn in_details(details: &[CodeBlockDetail], pos: usize) -> bool {
+    let next = details.partition_point(|detail| detail.start <= pos);
+    next > 0 && pos < details[next - 1].end
+}
+
 /// Mark each line that starts in one of `ranges`, which are whole lines, as code.
 fn mark_code_lines(lines: &mut [LineInfo], line_offsets: &[usize], ranges: &[(usize, usize)]) {
     for &(start, end) in ranges {
@@ -4394,34 +4503,33 @@ fn mark_code_lines(lines: &mut [LineInfo], line_offsets: &[usize], ranges: &[(us
 
 /// Detect footnote definitions and mark their continuation lines.
 ///
-/// Uses pulldown-cmark to find footnote definition ranges and fenced code
-/// blocks within them, then:
-/// 1. Sets `in_footnote_definition = true` on all lines within
-/// 2. Clears `in_code_block = false` on continuation lines that were
-///    misidentified as indented code blocks (but preserves real fenced
-///    code blocks within footnotes)
+/// Uses pulldown-cmark to find footnote definition ranges and the code blocks
+/// within them, then sets `in_footnote_definition` on all lines of a definition
+/// and leaves `in_code_block` only on those of its code blocks. A parse that knows
+/// no footnotes takes every indented continuation line for code.
 ///
-/// Returns the byte ranges of the indented code blocks the parser finds inside
-/// footnote definitions. Their lines lose `in_code_block` with the continuation
-/// lines above, so the ranges are what still says they are code.
+/// An indented line that is not marked as code before this is the text of another
+/// container, such as an admonition of MkDocs, and stays that. MDX has no indented code.
 fn detect_footnote_definitions(
-    content: &str,
+    body: crate::utils::parser_options::MarkdownBody<'_>,
+    flavor: MarkdownFlavor,
     lines: &mut [types::LineInfo],
     line_offsets: &[usize],
     labels: &mut Vec<String>,
+    starts: &mut Vec<usize>,
     definitions: &mut Vec<std::ops::Range<usize>>,
-) -> Vec<(usize, usize)> {
+) {
     use pulldown_cmark::{CodeBlockKind, Event, Tag, TagEnd};
 
     // A footnote definition must begin with this literal prefix.
-    if !content.contains("[^") {
-        return Vec::new();
+    if !body.text().contains("[^") {
+        return;
     }
 
-    let options = crate::utils::parser_options::rumdl_parser_options_for(content);
-    let parser = crate::utils::parser_options::document_events(content, options);
+    let options = crate::utils::parser_options::rumdl_parser_options_for(body.text());
+    let parser = body.events(options);
 
-    // Collect footnote ranges and fenced code block ranges within them
+    // Collect footnote ranges and the ranges of the code blocks within them
     let mut footnote_ranges: Vec<(usize, usize)> = Vec::new();
     let mut fenced_code_ranges: Vec<(usize, usize)> = Vec::new();
     let mut indented_code_ranges: Vec<(usize, usize)> = Vec::new();
@@ -4440,7 +4548,7 @@ fn detect_footnote_definitions(
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) if in_footnote => {
                 fenced_code_ranges.push((range.start, range.end));
             }
-            Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) if in_footnote => {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) if in_footnote && !flavor.supports_jsx() => {
                 indented_code_ranges.push((range.start, range.end));
             }
             _ => {}
@@ -4453,10 +4561,21 @@ fn detect_footnote_definitions(
             .saturating_sub(1)
     };
 
+    let line_count = lines.len();
+    let lines_of = |&(start, end): &(usize, usize)| {
+        byte_to_line(start)..line_offsets.partition_point(|&offset| offset < end).min(line_count)
+    };
+    let mut code_lines: Vec<usize> = indented_code_ranges.iter().flat_map(lines_of).collect();
+    code_lines.retain(|&line| lines[line].in_code_block);
+    code_lines.extend(fenced_code_ranges.iter().flat_map(lines_of));
+
     // Mark footnote definition lines
-    for &(start, end) in &footnote_ranges {
-        let start_line = byte_to_line(start);
-        let end_line = line_offsets.partition_point(|&offset| offset < end).min(lines.len());
+    for range in &footnote_ranges {
+        let std::ops::Range {
+            start: start_line,
+            end: end_line,
+        } = lines_of(range);
+        starts.push(start_line);
 
         // The end of a parsed definition can include the indentation
         // before the next marker. Keep both parts of a shared line in
@@ -4474,14 +4593,7 @@ fn detect_footnote_definitions(
         }
     }
 
-    // Restore in_code_block for fenced code blocks within footnotes
-    for &(start, end) in &fenced_code_ranges {
-        let start_line = byte_to_line(start);
-        let end_line = line_offsets.partition_point(|&offset| offset < end).min(lines.len());
-
-        for line in &mut lines[start_line..end_line] {
-            line.in_code_block = true;
-        }
+    for line in code_lines {
+        lines[line].in_code_block = true;
     }
-    indented_code_ranges
 }

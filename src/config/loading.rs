@@ -11,10 +11,11 @@ use super::flavor::ConfigValidated;
 use super::parsers;
 use super::registry::RuleRegistry;
 use super::source_tracking::{
-    ConfigSource, ConfigValidationWarning, SourcedConfig, SourcedConfigFragment, SourcedGlobalConfig, SourcedValue,
+    ConfigSource, ConfigValidationWarning, SourcedConfig, SourcedConfigFragment, SourcedGlobalConfig,
+    SourcedRuleConfig, SourcedValue,
 };
 use super::types::{
-    Config, ConfigError, ConfigOrigin, DiscoveredConfigError, GlobalConfig, MARKDOWNLINT_CONFIG_FILES,
+    Config, ConfigError, ConfigFileKind, ConfigOrigin, DiscoveredConfigError, GlobalConfig, MARKDOWNLINT_CONFIG_FILES,
     RUMDL_CONFIG_FILES, RuleConfig, WITHHELD,
 };
 use super::user_paths::{self, Platform, UserCandidate};
@@ -785,6 +786,12 @@ fn load_config_with_extends(
             Some(f) => f,
             None => return Ok(()), // No [tool.rumdl] section
         }
+    } else if matches!(origin, ConfigOrigin::Direct)
+        && let Some(json) = parsers::rumdl_json(&path_str, &content)
+    {
+        let toml =
+            parsers::rumdl_json_as_toml(json).map_err(|e| ConfigError::ParseError(format!("{described}: {e}")))?;
+        parsers::parse_rumdl_toml(&toml, &path_str, chain_source, origin)?
     } else {
         parsers::parse_rumdl_toml(&content, &path_str, chain_source, origin)?
     };
@@ -830,6 +837,12 @@ fn load_config_with_extends(
     sourced_config.loaded_files.push(path_str);
 
     Ok(())
+}
+
+/// Whether the file at `path` holds rumdl's settings as JSON. A file that cannot be read
+/// does not: whoever loads it reports why.
+fn is_rumdl_json(path: &str) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|content| parsers::rumdl_json(path, &content).is_some())
 }
 
 /// Whether a rule list contains the keyword that stands for every rule.
@@ -920,6 +933,7 @@ impl SourcedConfig<ConfigLoaded> {
         self.global.fixable.merge_from(fragment.global.fixable);
         self.global.unfixable.merge_from(fragment.global.unfixable);
         self.global.flavor.merge_from(fragment.global.flavor);
+        self.global.dollar_math.merge_from(fragment.global.dollar_math);
         self.global.force_exclude.merge_from(fragment.global.force_exclude);
         self.global.editorconfig.merge_from(fragment.global.editorconfig);
 
@@ -1216,37 +1230,15 @@ impl SourcedConfig<ConfigLoaded> {
             sourced_config.project_root = Some(project_root);
         }
 
-        // Known markdownlint config files
-        const MARKDOWNLINT_FILENAMES: &[&str] = &[
-            ".markdownlint-cli2.jsonc",
-            ".markdownlint-cli2.yaml",
-            ".markdownlint-cli2.yml",
-            ".markdownlint.json",
-            ".markdownlint.yaml",
-            ".markdownlint.yml",
-        ];
-
-        if filename == "pyproject.toml" || filename == ".rumdl.toml" || filename == "rumdl.toml" {
-            // Use extends-aware loading for rumdl TOML configs
-            let mut chain = ExtendsChain::default();
-            let chain_source = source_from_filename(filename);
-            load_config_with_extends(
-                sourced_config,
-                path_obj,
-                &mut chain,
-                chain_source,
-                ConfigOrigin::Direct,
-                &FsConfigFiles,
-            )?;
-        } else if MARKDOWNLINT_FILENAMES.contains(&filename)
-            || path_str.ends_with(".json")
-            || path_str.ends_with(".jsonc")
-            || path_str.ends_with(".yaml")
-            || path_str.ends_with(".yml")
-        {
+        let holds_markdownlint_settings = match ConfigFileKind::of(path_obj) {
+            ConfigFileKind::Toml => false,
+            ConfigFileKind::Json => !is_rumdl_json(path),
+            ConfigFileKind::Markdownlint => true,
+        };
+        if holds_markdownlint_settings {
             // Parse as markdownlint config (JSON/YAML) - no extends support. An explicit
             // config is standalone, so it inherits nothing from parent directories.
-            if MARKDOWNLINT_CLI2_CONFIG_FILES.contains(&filename)
+            if MARKDOWNLINT_CLI2_CONFIG_FILES.contains(&&*filename.to_ascii_lowercase())
                 && let Some(patterns) =
                     crate::markdownlint_config::read_cli2_ignores(&path_str).map_err(ConfigError::ParseError)?
             {
@@ -1261,7 +1253,7 @@ impl SourcedConfig<ConfigLoaded> {
             sourced_config.merge(fragment);
             sourced_config.loaded_files.extend(chain);
         } else {
-            // Try TOML with extends support
+            // TOML, or rumdl's settings as JSON, with extends support
             let mut chain = ExtendsChain::default();
             let chain_source = source_from_filename(filename);
             load_config_with_extends(
@@ -1773,7 +1765,7 @@ impl SourcedConfig<ConfigLoaded> {
     /// let config: Config = validated.into();
     /// ```
     pub fn validate(self, registry: &RuleRegistry) -> Result<SourcedConfig<ConfigValidated>, ConfigError> {
-        let warnings = validate_config_sourced_internal(&self, registry);
+        let warnings = validate_config_sourced_internal(&self, || registry);
 
         Ok(SourcedConfig {
             global: self.global,
@@ -1875,19 +1867,8 @@ impl SourcedConfig<ConfigLoaded> {
         };
 
         let filename = config_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let path_str = config_path.display().to_string();
 
-        // Determine if this is a markdownlint config or rumdl config
-        let is_markdownlint = MARKDOWNLINT_CONFIG_FILES.contains(&filename)
-            || (filename != "pyproject.toml"
-                && filename != ".rumdl.toml"
-                && filename != "rumdl.toml"
-                && (path_str.ends_with(".json")
-                    || path_str.ends_with(".jsonc")
-                    || path_str.ends_with(".yaml")
-                    || path_str.ends_with(".yml")));
-
-        if is_markdownlint {
+        if ConfigFileKind::of(config_path) != ConfigFileKind::Toml {
             // Per-directory markdownlint discovery keeps the same rumdl-specific
             // user defaults as initial CLI and LSP discovery.
             Self::load_user_config(&mut sourced_config, None, None)?;
@@ -1968,6 +1949,7 @@ impl From<SourcedGlobalConfig> for GlobalConfig {
             fixable: sourced.fixable.value,
             unfixable: sourced.unfixable.value,
             flavor: sourced.flavor.value,
+            dollar_math: sourced.dollar_math.value,
             force_exclude: sourced.force_exclude.value,
             cache_dir: sourced.cache_dir.map(|v| v.value),
             cache: sourced.cache.value,
@@ -1980,27 +1962,48 @@ impl From<SourcedGlobalConfig> for GlobalConfig {
     }
 }
 
+/// The rule sections as rules read them, and the options in each whose value a
+/// message may not quote.
+pub(super) fn effective_rules(
+    sourced: &BTreeMap<String, SourcedRuleConfig>,
+) -> (
+    BTreeMap<String, RuleConfig>,
+    BTreeMap<String, std::collections::BTreeSet<String>>,
+) {
+    let mut rules = BTreeMap::new();
+    let mut withheld = BTreeMap::new();
+    for (rule_name, section) in sourced {
+        // Normalize rule name to uppercase for case-insensitive lookup
+        let rule_name = rule_name.to_ascii_uppercase();
+        let withheld_options: std::collections::BTreeSet<String> = section
+            .values
+            .keys()
+            .filter(|key| section.withheld_keys.contains(*key))
+            .cloned()
+            .collect();
+        if !withheld_options.is_empty() {
+            withheld.insert(rule_name.clone(), withheld_options);
+        }
+        let rule_config = RuleConfig {
+            severity: section.severity.as_ref().map(|severity| severity.value),
+            values: section
+                .values
+                .iter()
+                .map(|(key, value)| (key.clone(), value.value.clone()))
+                .collect(),
+        };
+        rules.insert(rule_name, rule_config);
+    }
+    (rules, withheld)
+}
+
 /// Convert a validated configuration to the final Config type.
 ///
 /// This implementation only exists for `SourcedConfig<ConfigValidated>`,
 /// ensuring that validation must occur before conversion.
 impl From<SourcedConfig<ConfigValidated>> for Config {
     fn from(sourced: SourcedConfig<ConfigValidated>) -> Self {
-        let mut rules = BTreeMap::new();
-        let mut withheld_rule_values = std::collections::BTreeSet::new();
-        for (rule_name, sourced_rule_cfg) in sourced.rules {
-            // Normalize rule name to uppercase for case-insensitive lookup
-            let normalized_rule_name = rule_name.to_ascii_uppercase();
-            let severity = sourced_rule_cfg.severity.map(|sv| sv.value);
-            let mut values = BTreeMap::new();
-            for (key, sourced_val) in sourced_rule_cfg.values {
-                values.insert(key, sourced_val.value);
-            }
-            if values.keys().any(|key| sourced_rule_cfg.withheld_keys.contains(key)) {
-                withheld_rule_values.insert(normalized_rule_name.clone());
-            }
-            rules.insert(normalized_rule_name, RuleConfig { severity, values });
-        }
+        let (rules, withheld_rule_values) = effective_rules(&sourced.rules);
         // A site decides the flavor of its pages only when nothing else was asked
         // for: a `flavor` set anywhere, even to `standard`, is the user's choice.
         // Sites are read from the filesystem, so only the builds that have one

@@ -1,12 +1,19 @@
 //! Project-specific semantic break words extend the built-in English list.
 
-use std::{fs, path::Path, process::Command};
+use std::{collections::BTreeMap, fs, path::Path, process::Command};
 
 fn run(command: &str, dir: &Path) -> std::process::Output {
     run_with(command, dir, &[])
 }
 
 fn run_with(command: &str, dir: &Path, overrides: &[&str]) -> std::process::Output {
+    configured_command(command, dir, overrides)
+        .arg("doc.md")
+        .output()
+        .unwrap()
+}
+
+fn configured_command(command: &str, dir: &Path, overrides: &[impl AsRef<std::ffi::OsStr>]) -> Command {
     let mut process = Command::new(env!("CARGO_BIN_EXE_rumdl"));
     process.current_dir(dir).args([
         command,
@@ -22,7 +29,113 @@ fn run_with(command: &str, dir: &Path, overrides: &[&str]) -> std::process::Outp
     for setting in overrides {
         process.arg("-c").arg(setting);
     }
-    process.arg("doc.md").output().unwrap()
+    process
+}
+
+type Examples = Vec<(String, String)>;
+
+/// Group examples within one test by the settings and commands they exercise.
+/// Separate files keep document boundaries and line endings observable.
+#[derive(Default)]
+struct ReflowCases {
+    semantic: BTreeMap<(String, Vec<String>), Examples>,
+    footnotes: BTreeMap<(String, usize), Examples>,
+}
+
+impl ReflowCases {
+    fn inline_reflow(&mut self, flavor: &str, examples: &[(&str, &str)]) {
+        self.reflow_with(flavor, examples, &[]);
+    }
+
+    fn reflow_with(&mut self, flavor: &str, examples: &[(&str, &str)], overrides: &[&str]) {
+        let key = (flavor.to_owned(), overrides.iter().map(|s| (*s).to_owned()).collect());
+        self.semantic.entry(key).or_default().extend(
+            examples
+                .iter()
+                .map(|&(input, expected)| (input.to_owned(), expected.to_owned())),
+        );
+    }
+
+    fn narrow_footnote(&mut self, flavor: &str, input: &str, expected: &str) {
+        self.footnote_width(flavor, input, expected, 20);
+    }
+
+    fn footnote_width(&mut self, flavor: &str, input: &str, expected: &str, width: usize) {
+        self.footnotes
+            .entry((flavor.to_owned(), width))
+            .or_default()
+            .push((input.to_owned(), expected.to_owned()));
+    }
+
+    fn pandoc_example(&mut self, example: &str) {
+        let input = format!("{example}\n\n[^2]: Separate footnote\n");
+        let expected = format!("{example}\n\n[^2]: Separate\n    footnote\n");
+        for flavor in ["pandoc", "quarto"] {
+            self.narrow_footnote(flavor, &input, &expected);
+        }
+    }
+
+    fn run(self) {
+        assert!(!self.semantic.is_empty() || !self.footnotes.is_empty());
+        for ((flavor, overrides), examples) in self.semantic {
+            let config = format!(
+                "[global]\nflavor = \"{flavor}\"\n\n[MD013]\nreflow = true\nline-length = 80\nreflow-mode = \"semantic-line-breaks\"\n"
+            );
+            run_examples(&config, &overrides, &examples, ["fmt", "check"]);
+        }
+        // Literal examples can retain an advisory at narrow widths. Check
+        // convergence independently of the remaining warnings.
+        for ((flavor, width), examples) in self.footnotes {
+            let config = format!("[global]\nflavor='{flavor}'\n[MD013]\nreflow=true\nline-length={width}\n");
+            run_examples(&config, &[], &examples, ["fmt", "fmt"]);
+        }
+    }
+}
+
+fn write_inputs(dir: &Path, inputs: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<String> {
+    inputs
+        .into_iter()
+        .enumerate()
+        .map(|(i, input)| {
+            let file = format!("doc{i}.md");
+            fs::write(dir.join(&file), input.as_ref()).unwrap();
+            file
+        })
+        .collect()
+}
+
+fn run_examples<const N: usize>(
+    config: &str,
+    overrides: &[String],
+    examples: &[(String, String)],
+    commands: [&str; N],
+) -> (tempfile::TempDir, Vec<String>) {
+    assert!(!commands.is_empty());
+    assert!(!examples.is_empty());
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(".rumdl.toml"), config).unwrap();
+    let files = write_inputs(dir.path(), examples.iter().map(|(input, _)| input));
+    assert_eq!(files.len(), examples.len());
+    for command in commands {
+        let output = configured_command(command, dir.path(), overrides)
+            .args(&files)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{command} {config} {overrides:?}: {output:?}\nInputs: {:?}",
+            files
+                .iter()
+                .zip(examples)
+                .map(|(file, (input, _))| (file, input))
+                .collect::<Vec<_>>(),
+        );
+        for (file, (input, expected)) in files.iter().zip(examples) {
+            let actual = fs::read_to_string(dir.path().join(file)).unwrap();
+            assert_eq!(&actual, expected, "{command} {config} {overrides:?} {file}: {input:?}");
+        }
+    }
+    (dir, files)
 }
 
 #[test]
@@ -316,16 +429,18 @@ fn semantic_reflow_resumes_only_in_prose_files_in_every_flavor() {
 
 #[test]
 fn semantic_reflow_keeps_the_column_before_a_trailing_tab() {
+    let mut cases = ReflowCases::default();
     // Wrapping before See loses a hard break. Wrapping before First creates one.
     for flavor in ["pandoc", "quarto", "mkdocs"] {
         for word in ["First", "See", "猫猫猫"] {
             for gap in ["\t", " \t", "\t ", "\t\t"] {
                 let input = format!("One. Two. {word}{gap}\nSecond.\n");
-                verify_inline_reflow(flavor, &[(&input, &input)]);
+                cases.inline_reflow(flavor, &[(&input, &input)]);
             }
         }
     }
-    verify_inline_reflow("standard", &[("First\t\nSecond.\n", "First Second.\n")]);
+    cases.inline_reflow("standard", &[("First\t\nSecond.\n", "First Second.\n")]);
+    cases.run();
 }
 
 #[test]
@@ -333,11 +448,11 @@ fn semantic_reflow_preserves_pandoc_abbreviation_spacing() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("doc.md");
     for flavor in ["pandoc", "quarto"] {
-        fs::write(
-            dir.path().join(".rumdl.toml"),
-            format!("[global]\nflavor = \"{flavor}\"\n\n[MD013]\nreflow = true\nreflow-mode = \"semantic-line-breaks\"\nline-length = 20\n"),
-        )
-        .unwrap();
+        let config = format!(
+            "[global]\nflavor = \"{flavor}\"\n\n[MD013]\nreflow = true\nreflow-mode = \"semantic-line-breaks\"\nline-length = 20\n"
+        );
+        fs::write(dir.path().join(".rumdl.toml"), &config).unwrap();
+        let mut examples = Vec::new();
         for title in ["Dr.", "Prof.", "Mr.", "Jan.", "No."] {
             for gap in [" ", "\n", "\t"] {
                 let input = format!("After many attempts\ntoday, I talked to\n{title}{gap}Smith today.\n");
@@ -346,14 +461,10 @@ fn semantic_reflow_preserves_pandoc_abbreviation_spacing() {
                 } else {
                     format!("After many attempts\ntoday,\nI talked to\n{title} Smith today.\n")
                 };
-                fs::write(&path, input).unwrap();
-                let fmt = run("fmt", dir.path());
-                assert!(fmt.status.success(), "{flavor}: {fmt:?}");
-                assert_eq!(fs::read_to_string(&path).unwrap(), expected, "{flavor}: {gap:?}");
-                let check = run("check", dir.path());
-                assert!(check.status.success(), "{flavor}: {check:?}");
+                examples.push((input, expected));
             }
         }
+        run_examples(&config, &[], &examples, ["fmt", "check"]);
         fs::write(&path, "After many attempts today, I talked to Jan. Smith today.\n").unwrap();
         let setting = &["MD013.reflow-sentence-double-space=true"];
         let fmt = run_with("fmt", dir.path(), setting);
@@ -685,6 +796,7 @@ fn custom_break_words_do_not_change_other_reflow_modes() {
 
 #[test]
 fn semantic_reflow_keeps_tabs_inside_markup_and_formats_independent_prose() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto", "mkdocs"] {
         let mut protected = String::new();
         for fragment in [
@@ -709,7 +821,7 @@ fn semantic_reflow_keeps_tabs_inside_markup_and_formats_independent_prose() {
         }
         let input = format!("First. Second.\n\n{protected}Third. Fourth.\n");
         let expected = format!("First.\nSecond.\n\n{protected}Third.\nFourth.\n");
-        verify_inline_reflow(
+        cases.inline_reflow(
             flavor,
             &[
                 (&input, &expected),
@@ -717,10 +829,12 @@ fn semantic_reflow_keeps_tabs_inside_markup_and_formats_independent_prose() {
             ],
         );
     }
+    cases.run();
 }
 
 #[test]
 fn semantic_reflow_preserves_tabbed_mkdocs_containers() {
+    let mut cases = ReflowCases::default();
     for (marker, indent) in [
         ("!!! note", "    "),
         ("=== \"Tab\"", "    "),
@@ -731,9 +845,10 @@ fn semantic_reflow_preserves_tabbed_mkdocs_containers() {
             "One. Two. [text](a b\t\t\n\"title\") done. More.",
         ] {
             let input = format!("{marker}\n\n{indent}{}\n", body.replace('\n', &format!("\n{indent}")));
-            verify_inline_reflow("mkdocs", &[(&input, &input)]);
+            cases.inline_reflow("mkdocs", &[(&input, &input)]);
         }
     }
+    cases.run();
 }
 
 #[test]
@@ -769,28 +884,11 @@ fn semantic_reflow_keeps_real_tab_breaks_in_containers_and_notes() {
     }
 }
 
-fn verify_inline_reflow(flavor: &str, examples: &[(&str, &str)]) {
-    verify_reflow_with(flavor, examples, &[]);
-}
-
-fn verify_reflow_with(flavor: &str, examples: &[(&str, &str)], overrides: &[&str]) {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("doc.md");
-    fs::write(dir.path().join(".rumdl.toml"),
-        format!("[global]\nflavor = \"{flavor}\"\n\n[MD013]\nreflow = true\nline-length = 80\nreflow-mode = \"semantic-line-breaks\"\n")).unwrap();
-    for &(input, expected) in examples {
-        fs::write(&path, input).unwrap();
-        let fmt = run_with("fmt", dir.path(), overrides);
-        assert!(fmt.status.success(), "{flavor}: {fmt:?}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), expected, "{flavor}: {input:?}");
-        assert!(
-            run_with("check", dir.path(), overrides).status.success(),
-            "{flavor}: {input:?}"
-        );
-    }
-}
-
 fn length_warnings(dir: &Path) -> Vec<serde_json::Value> {
+    length_warnings_for(dir, &["doc.md"])
+}
+
+fn length_warnings_for(dir: &Path, files: &[impl AsRef<std::ffi::OsStr>]) -> Vec<serde_json::Value> {
     let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
         .current_dir(dir)
         .args([
@@ -802,8 +900,8 @@ fn length_warnings(dir: &Path) -> Vec<serde_json::Value> {
             "json",
             "--config",
             ".rumdl.toml",
-            "doc.md",
         ])
+        .args(files)
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -812,6 +910,7 @@ fn length_warnings(dir: &Path) -> Vec<serde_json::Value> {
 
 #[test]
 fn semantic_reflow_keeps_the_link_budget_after_a_plain_footnote_paragraph() {
+    let mut cases = ReflowCases::default();
     let start = "Text.[^longer-label]\n\n[^longer-label]: Hi.\n\n";
     let prose = "    Good morning here comes another longer line of prose.";
     let link = "    [some more fancy words here xyz](url \"title aa\") and more.";
@@ -819,11 +918,12 @@ fn semantic_reflow_keeps_the_link_budget_after_a_plain_footnote_paragraph() {
     let expected = format!(
         "{start}    Good morning here comes\n    another longer line of prose.\n\n    [some more fancy\n    words here\n    xyz](url \"title aa\")\n    and more.\n"
     );
-    verify_reflow_with(
+    cases.reflow_with(
         "standard",
         &[(&input, &expected)],
         &["MD013.line-length=33", "MD013.reflow-break-link-text=true"],
     );
+    cases.run();
 }
 
 #[test]
@@ -850,11 +950,13 @@ fn reflow_charges_a_long_footnote_label_to_the_first_line_only() {
 
 #[test]
 fn reflow_does_not_expose_a_definition_at_a_footnote_break() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         let input = "Text[^1]\n\n[^1]: The cost is ~ 50  \n    More text.\n";
         let primary = "Text[^1]\n\n[^1]: The estimated costs ~ 50 today.\n";
-        verify_reflow_with(flavor, &[(input, input), (primary, primary)], &["MD013.line-length=20"]);
+        cases.reflow_with(flavor, &[(input, input), (primary, primary)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
@@ -935,36 +1037,42 @@ fn reflow_checks_for_tables_before_the_first_overlong_line() {
 
 #[test]
 fn reflow_preserves_a_deferred_marker_before_a_heading() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto", "mkdocs", "standard"] {
         for prefix in ["[^x]:\n    ", "[^x]: "] {
             let input = format!("Text[^x]\n\n{prefix}Header\n    ===\n\n    Short. More.\n");
             let expected = input.replace("Short. More.", "Short.\n    More.");
-            verify_reflow_with(flavor, &[(&input, &expected)], &["MD013.line-length=20"]);
+            cases.reflow_with(flavor, &[(&input, &expected)], &["MD013.line-length=20"]);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_simple_table_rows_aligned_in_footnotes() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         let start = "Text[^x]\n\n[^x]: Foo.\n\n    Category Earnings\n    -------- --------\n    Software Millions\n\n";
         let input = format!("{start}    A very long paragraph of ordinary text that should wrap here.\n");
         let expected =
             format!("{start}    A very long\n    paragraph of\n    ordinary text\n    that should wrap\n    here.\n");
-        verify_reflow_with(
+        cases.reflow_with(
             flavor,
             &[(&input, &expected)],
             &["MD013.line-length=20", "MD013.reflow-mode='default'"],
         );
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_multiline_table_rows_in_a_footnote() {
+    let mut cases = ReflowCases::default();
     let table = "    -----------------\n    Category Earnings\n    -------- --------\n    Software Millions\n\n    Hardware Billions\n\n    Gameplay Hundreds\n    -----------------";
     let input = format!("Text[^x]\n\n[^x]: Foo.\n\n{table}\n\n    Short. More.\n");
     let expected = input.replace("Short. More.", "Short.\n    More.");
-    verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+    cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+    cases.run();
 }
 
 #[test]
@@ -994,10 +1102,11 @@ fn reflow_fits_multiple_sentences_in_narrow_footnotes_with_double_spacing_enable
 
 #[test]
 fn reflow_keeps_a_double_sentence_gap_in_a_narrow_footnote() {
+    let mut cases = ReflowCases::default();
     let input = "Text[^x]\n\n[^x]: Hello there.  This is a long sentence with many words in it.\n";
     let expected = "Text[^x]\n\n[^x]: Hello there.  This\n    is a long sentence\n    with many words in\n    it.\n";
     for mode in ["default", "normalize"] {
-        verify_reflow_with(
+        cases.reflow_with(
             "standard",
             &[(input, expected)],
             &[
@@ -1007,173 +1116,169 @@ fn reflow_keeps_a_double_sentence_gap_in_a_narrow_footnote() {
             ],
         );
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_wraps_before_the_thematic_break_in_a_footnote() {
+    let mut cases = ReflowCases::default();
     let input = "Text[^x]\n\n[^x]: A very long sentence that should wrap before the thematic break.\n    - - -\n";
     let expected =
         "Text[^x]\n\n[^x]: A very long sentence\n    that should wrap before\n    the thematic break.\n    - - -\n";
     for flavor in ["standard", "pandoc", "quarto"] {
-        verify_reflow_with(
+        cases.reflow_with(
             flavor,
             &[(input, expected)],
             &["MD013.line-length=30", "MD013.reflow-mode='default'"],
         );
     }
-}
-
-// Literal examples can retain an advisory at narrow widths. Check the
-// emitted bytes and convergence independently of the remaining warnings.
-fn verify_narrow_footnote(flavor: &str, input: &str, expected: &str) {
-    verify_footnote_width(flavor, input, expected, 20);
-}
-
-fn verify_footnote_width(flavor: &str, input: &str, expected: &str, width: usize) {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("doc.md");
-    fs::write(
-        dir.path().join(".rumdl.toml"),
-        format!("[global]\nflavor='{flavor}'\n[MD013]\nreflow=true\nline-length={width}\n"),
-    )
-    .unwrap();
-    fs::write(&path, input).unwrap();
-    for _ in 0..2 {
-        let fmt = run_with("fmt", dir.path(), &[]);
-        assert!(fmt.status.success(), "{flavor}: {fmt:?}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), expected, "{flavor}: {input:?}");
-    }
-}
-
-fn verify_pandoc_example(example: &str) {
-    let input = format!("{example}\n\n[^2]: Separate footnote\n");
-    let expected = format!("{example}\n\n[^2]: Separate\n    footnote\n");
-    for flavor in ["pandoc", "quarto"] {
-        verify_footnote_width(flavor, &input, &expected, 20);
-    }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_pandoc_fenced_examples_outside_notes() {
-    verify_pandoc_example("> ~~~markdown\n[^1]: Example footnote\n> ~~~");
-    verify_pandoc_example("- ~~~\n[^1]: Example footnote\n  ~~~");
+    let mut cases = ReflowCases::default();
+    cases.pandoc_example("> ~~~markdown\n[^1]: Example footnote\n> ~~~");
+    cases.pandoc_example("- ~~~\n[^1]: Example footnote\n  ~~~");
+    cases.run();
 }
 
 #[test]
 fn reflow_resolves_enclosing_fences_in_combined_edits() {
+    let mut cases = ReflowCases::default();
     let source = "> ~~~\n[^1]: sample\n~~~\n\n[^2]: This footnote has enough ordinary words to exceed the limit.\n\n[^3]: Note\n";
     for tail in ["\n    # Title - one\n", "\n    A | B\n    - | -\n    a | b\n", ""] {
         let input = format!("{source}{tail}");
         let expected = input.replace("ordinary words", "ordinary\n    words");
         for flavor in ["pandoc", "quarto"] {
-            verify_footnote_width(flavor, &input, &expected, 40);
+            cases.footnote_width(flavor, &input, &expected, 40);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_competing_list_fences_opaque() {
+    let mut cases = ReflowCases::default();
     for marker in ["-", "1."] {
         let block = format!("{marker} ~~~\n[^1]: Example footnote\n~~~\n\nprint('hello    world')\n\n~~~");
-        verify_pandoc_example(&block);
-        verify_footnote_width("pandoc", &block, &block, 20);
+        cases.pandoc_example(&block);
+        cases.footnote_width("pandoc", &block, &block, 20);
         let input = format!("{block}\n[^2]: Separate footnote\n");
-        verify_footnote_width(
+        cases.footnote_width(
             "pandoc",
             &input,
             &input.replace("Separate footnote", "Separate\n    footnote"),
             20,
         );
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_unicode_spaces_in_list_text() {
+    let mut cases = ReflowCases::default();
     for gap in ['\u{a0}', '\u{202f}', '\u{3000}'] {
         let input = format!("- Item\n  > quote\n\n  {gap}Hello\n   words here\n");
-        verify_footnote_width("standard", &input, &input, 80);
+        cases.footnote_width("standard", &input, &input, 80);
         let input = format!("- Item\n  > quote\n\n  {gap}Hello there nice people\n   words here\n");
         let expected = format!("- Item\n  > quote\n\n  {gap}Hello there nice\n  people words here\n");
-        verify_footnote_width("standard", &input, &expected, 20);
+        cases.footnote_width("standard", &input, &expected, 20);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_lazy_fence_closers_in_pandoc_notes() {
+    let mut cases = ReflowCases::default();
     for opener in ["> ~~~sh", "- ~~~sh"] {
         for lead in ["", "    Foo\nlazy prose\n\n"] {
             let code = format!("See[^x].\n\n[^x]: Hello.\n\n{lead}    {opener}\n    echo hello everybody\n~~~");
-            verify_pandoc_example(&code);
+            cases.pandoc_example(&code);
         }
     }
     let unmatched = "See[^x].\n\n[^x]: Hello.\n\n    > ~~~sh\n    echo hello everybody\n";
-    verify_footnote_width(
+    cases.footnote_width(
         "pandoc",
         unmatched,
         &unmatched.replace("hello everybody", "hello\n    everybody"),
         20,
     );
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_lazy_table_rows_in_pandoc_notes() {
+    let mut cases = ReflowCases::default();
     for lead in ["", "Hello.\n\n    ", "Hello.\n\n    Foo\nlazy prose\n\n    "] {
-        verify_pandoc_example(&format!(
+        cases.pandoc_example(&format!(
             "See[^x].\n\n[^x]: {lead}Category Earnings\n    -------- --------\nSoftware Millions"
         ));
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_mkdocs_lazy_continuation_headings_and_terms() {
+    let mut cases = ReflowCases::default();
     for marker in ["===", ": A definition", "    : A definition", "\n    : A definition"] {
         let input = format!("See[^1].\n\n[^1]: First.\n\n    Installation tips\n{marker}\n\n[^2]: Separate footnote\n");
-        verify_footnote_width(
+        cases.footnote_width(
             "mkdocs",
             &input,
             &input.replace("Separate footnote", "Separate\n    footnote"),
             20,
         );
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_complete_multiline_reference_definitions() {
+    let mut cases = ReflowCases::default();
     for indent in ["", "    "] {
         let definition = format!("[link]:\n{indent}/url \"{}end\"\n", "word ".repeat(16));
         let input = format!("{definition}Read [link] here.\n");
-        verify_footnote_width("standard", &input, &input, 80);
+        cases.footnote_width("standard", &input, &input, 80);
         let input = format!("{definition}Read [link] here. This is a long paragraph which needs to wrap.\n");
         let expected = format!("{definition}Read [link] here. This is a long\nparagraph which needs to wrap.\n");
-        verify_footnote_width("standard", &input, &expected, 34);
+        cases.footnote_width("standard", &input, &expected, 34);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_indented_pandoc_table_headers_outside_notes() {
-    verify_pandoc_example("    X Meaning\n----- -----------------\n[^1]: Example footnote");
+    let mut cases = ReflowCases::default();
+    cases.pandoc_example("    X Meaning\n----- -----------------\n[^1]: Example footnote");
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_pandoc_inline_examples_across_apparent_headings() {
+    let mut cases = ReflowCases::default();
     for line in ["# Heading", "---", "<div>"] {
-        verify_pandoc_example(&format!("See `\n{line}\n[^1]: Example footnote\n`."));
+        cases.pandoc_example(&format!("See `\n{line}\n[^1]: Example footnote\n`."));
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_pandoc_inline_math_across_note_labels() {
-    verify_pandoc_example("Use $x\n[^1%]: Example footnote\ny$ today.");
-    verify_pandoc_example("> Use $x\n[^1%]: Example footnote\n> y$ today.");
+    let mut cases = ReflowCases::default();
+    cases.pandoc_example("Use $x\n[^1%]: Example footnote\ny$ today.");
+    cases.pandoc_example("> Use $x\n[^1%]: Example footnote\n> y$ today.");
     let input = "Use $4\n[^1]: Example footnote\nMy $2.\n";
-    verify_footnote_width("pandoc", input, &input.replace("Example ", "Example\n    "), 20);
+    cases.footnote_width("pandoc", input, &input.replace("Example ", "Example\n    "), 20);
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_standalone_breaks_in_lists_and_notes() {
+    let mut cases = ReflowCases::default();
     let note = "See[^x].\n\n[^x]: \\\n\n    # Heading\n";
     for mode in ["semantic-line-breaks", "sentence-per-line"] {
-        verify_reflow_with("pandoc", &[(note, note)], &[&format!("MD013.reflow-mode=\"{mode}\"")]);
+        cases.reflow_with("pandoc", &[(note, note)], &[&format!("MD013.reflow-mode=\"{mode}\"")]);
     }
     for (first, margin) in [
         ("- \\", "  "),
@@ -1185,50 +1290,58 @@ fn reflow_keeps_standalone_breaks_in_lists_and_notes() {
             "{first}\n{margin}This is an example of a long paragraph which is very long and should wrap normally into two lines.\n"
         );
         let expected = input.replace("wrap normally", &format!("wrap\n{margin}normally"));
-        verify_footnote_width("standard", &input, &expected, 80);
+        cases.footnote_width("standard", &input, &expected, 80);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_mkdocs_indented_note_examples() {
+    let mut cases = ReflowCases::default();
     let example = "Text\n  - Item\n\n    [^1]: We live in New York.\n";
     let input = format!("{example}\n[^2]: Separate footnote\n");
     let expected = format!("{example}\n[^2]: Separate\n    footnote\n");
-    verify_footnote_width("mkdocs", &input, &expected, 20);
-    verify_footnote_width(
+    cases.footnote_width("mkdocs", &input, &expected, 20);
+    cases.footnote_width(
         "mkdocs",
         "- Item\n\n    [^1]: We live in New York.\n",
         "- Item\n\n    [^1]: We live in\n    New York.\n",
         20,
     );
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_mkdocs_item_counts() {
+    let mut cases = ReflowCases::default();
     for prefix in ["- ", "> - "] {
         let item = format!("{prefix}Please see example 2. Then continue reading.\n");
-        verify_footnote_width("mkdocs", &item, &item, 22);
+        cases.footnote_width("mkdocs", &item, &item, 22);
     }
     let input = "- Please see example a. Then continue reading.\n";
     let expected = "- Please see example\n    a. Then continue\n    reading.\n";
-    verify_footnote_width("mkdocs", input, expected, 22);
+    cases.footnote_width("mkdocs", input, expected, 22);
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_footnote_examples_in_mkdocs_html_containers() {
+    let mut cases = ReflowCases::default();
     for wrapper in ["div", "section", "article"] {
         for tag in ["pre", "textarea", "script", "style"] {
             let outer =
                 format!("<{wrapper}>\n\n    <{tag}>\n\n[^1]: Example footnote\n\n    </{tag}>\n\n</{wrapper}>\n\n");
             let input = format!("{outer}[^2]: Example footnote\n");
             let expected = format!("{outer}[^2]: Example\n    footnote\n");
-            verify_narrow_footnote("mkdocs", &input, &expected);
+            cases.narrow_footnote("mkdocs", &input, &expected);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_nested_pandoc_fences_with_lazy_content() {
+    let mut cases = ReflowCases::default();
     for (open, close) in [
         ("- ~~~", "~~~"),
         ("- ~~~txt", "~~~~"),
@@ -1245,12 +1358,14 @@ fn reflow_preserves_nested_pandoc_fences_with_lazy_content() {
             "See[^x].\n\n[^x]: Hi.\n\n    {open}\n    echo Hello everybody\n    {close}\n\n    This is quite long\n"
         );
         let expected = input.replace("This is quite long", "This is quite\n    long");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_both_fences_when_a_lazy_closer_can_open_another_block() {
+    let mut cases = ReflowCases::default();
     for tail in [
         "      second long line here\n\n",
         "    second long line here\n\n    ~~~~~\n\n",
@@ -1260,75 +1375,77 @@ fn reflow_keeps_both_fences_when_a_lazy_closer_can_open_another_block() {
             "See[^x].\n\n[^x]: Hi.\n\n    - ~~~\n    echo Hello everybody\n    ~~~\n\n{tail}    This is quite long\n"
         );
         let expected = input.replace("This is quite long", "This is quite\n    long");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_the_payload_between_ambiguous_fences() {
+    let mut cases = ReflowCases::default();
     for opener in ["- ~~~", "> ~~~", "- > ~~~"] {
         let mut input = format!("See[^x].\n\n[^x]: Hi.\n\n    {opener}\n    echo Hello everybody\n    ~~~\n");
         for _ in 0..4 {
             input.push_str("\n    another long line here\n\n    ~~~\n");
-            verify_narrow_footnote("pandoc", &input, &input);
+            cases.narrow_footnote("pandoc", &input, &input);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_avoids_exposing_pandoc_list_markers_in_item_prose() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         for marker in ["(a)", "(1)", "a.", "(i)", "i)", "(b)", "(iv)", "(@x)"] {
             let item = format!("- Consider this case {marker} before choosing an answer.");
             let input = format!("{item}\n\n  This is a separate paragraph here.\n");
             let expected = format!("{item}\n\n  This is a separate\n  paragraph here.\n");
-            verify_footnote_width(flavor, &input, &expected, 20);
+            cases.footnote_width(flavor, &input, &expected, 20);
         }
         for word in ["(a):", "(and)"] {
             let input = format!("- Consider this case {word} before choosing an answer.\n");
             let expected = format!("- Consider this case\n  {word} before\n  choosing an\n  answer.\n");
-            verify_footnote_width(flavor, &input, &expected, 20);
+            cases.footnote_width(flavor, &input, &expected, 20);
         }
         let nested = "- Intro\n  (a) before choosing an answer.\n";
-        verify_footnote_width(flavor, nested, nested, 20);
-        verify_footnote_width(
+        cases.footnote_width(flavor, nested, nested, 20);
+        cases.footnote_width(
             flavor,
             "- Consider this case\n  (a) before choosing an answer.\n",
             "- Consider this case\n  (a) before\n  choosing an\n  answer.\n",
             20,
         );
-        verify_footnote_width(
+        cases.footnote_width(
             flavor,
             "- Consider this case #. before choosing an answer.\n",
             "- Consider this\n  case #. before\n  choosing an\n  answer.\n",
             20,
         );
-        verify_footnote_width(
+        cases.footnote_width(
             flavor,
             "- Consider this case A. before choosing an answer.\n",
             "- Consider this case\n  A. before choosing\n  an answer.\n",
             20,
         );
     }
-    verify_footnote_width(
+    cases.footnote_width(
         "standard",
         "- Consider this case (a) before choosing an answer.\n",
         "- Consider this case\n  (a) before\n  choosing an\n  answer.\n",
         20,
     );
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_pandoc_markers_in_quotes_and_list_continuations() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("doc.md");
         for mode in ["default", "normalize"] {
-            fs::write(
-                dir.path().join(".rumdl.toml"),
-                format!("[global]\nflavor='{flavor}'\n[MD013]\nreflow=true\nline-length=26\nreflow-mode='{mode}'\n"),
-            )
-            .unwrap();
+            let config =
+                format!("[global]\nflavor='{flavor}'\n[MD013]\nreflow=true\nline-length=26\nreflow-mode='{mode}'\n");
+            let mut examples = Vec::new();
             for (start, margin) in [
                 ("- Outer\n\n  - Nested\n\n  ", "  "),
                 ("> - ", ">   "),
@@ -1343,70 +1460,75 @@ fn reflow_preserves_pandoc_markers_in_quotes_and_list_continuations() {
                     let paragraph = format!("{start}{body}\n\n");
                     let input = format!("{paragraph}A separate line of prose that still wraps.\n");
                     let expected = format!("{paragraph}A separate line of prose\nthat still wraps.\n");
-                    fs::write(&path, &input).unwrap();
-                    for _ in 0..2 {
-                        let fmt = run("fmt", dir.path());
-                        assert!(fmt.status.success(), "{fmt:?}");
-                        assert_eq!(
-                            fs::read_to_string(&path).unwrap(),
-                            expected,
-                            "{flavor} {mode} {input:?}"
-                        );
-                    }
-                    let warnings = length_warnings(dir.path());
-                    assert_eq!(warnings.len(), 1, "{warnings:?}");
-                    assert_eq!(warnings[0]["fixable"], false, "{warnings:?}");
+                    examples.push((input, expected));
                 }
+            }
+            let (dir, files) = run_examples(&config, &[], &examples, ["fmt", "fmt"]);
+            let warnings = length_warnings_for(dir.path(), &files);
+            assert_eq!(warnings.len(), files.len(), "{warnings:?}");
+            for file in &files {
+                let warning = warnings
+                    .iter()
+                    .find(|w| w["file"] == *file)
+                    .unwrap_or_else(|| panic!("missing MD013 warning for {file}: {warnings:?}"));
+                assert_eq!(warning["rule"], "MD013", "{warning:?}");
+                assert_eq!(warning["fixable"], false, "{warning:?}");
             }
         }
         let nested = "> > - Intro\n> >   (a) before and after the long afternoon.\n";
-        verify_footnote_width(flavor, nested, nested, 26);
-        verify_footnote_width(
+        cases.footnote_width(flavor, nested, nested, 26);
+        cases.footnote_width(
             flavor,
             "> > - alpha beta gamma delta (a) before\n",
             "> > - alpha beta gamma\n> >   delta (a) before\n",
             26,
         );
-        verify_footnote_width(
+        cases.footnote_width(
             flavor,
             "> alpha beta gamma delta (a) before\n",
             "> alpha beta gamma delta\n> (a) before\n",
             26,
         );
     }
-    verify_footnote_width(
+    cases.footnote_width(
         "standard",
         "> - alpha beta gamma delta (a) before\n",
         "> - alpha beta gamma delta\n>   (a) before\n",
         26,
     );
+    cases.run();
 }
 
 #[test]
 fn reflow_respects_marker_indentation_when_reflowing_siblings() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         for marker in ["-   ", "1.  "] {
             let input = format!("{marker}Choose option\n        (a) today\n\n    A longer paragraph here.\n");
             let expected = input.replace("paragraph here.", "paragraph\n    here.");
-            verify_footnote_width(flavor, &input, &expected, 24);
+            cases.footnote_width(flavor, &input, &expected, 24);
         }
         for (start, margin) in [("- ", "      "), ("> - ", ">       "), ("- ", "\t  ")] {
             let input = format!("{start}Consider this case\n{margin}(a) today and tomorrow.\n");
-            verify_footnote_width(flavor, &input, &input, start.len() + 18);
+            cases.footnote_width(flavor, &input, &input, start.len() + 18);
         }
         let nested = "> - Outer\n>\n>   > Intro\n>   > (a) before and after the long afternoon.\n";
-        verify_footnote_width(flavor, nested, nested, 26);
+        cases.footnote_width(flavor, nested, nested, 26);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_checks_list_ancestry_across_nested_quotes() {
+    let mut cases = ReflowCases::default();
     let nested = "> - Outer\n>\n>   > alpha beta gamma delta (a) hi\n>   > (a) bye\n";
-    verify_footnote_width("pandoc", nested, nested, 26);
+    cases.footnote_width("pandoc", nested, nested, 26);
+    cases.run();
 }
 
 #[test]
 fn reflow_respects_definition_term_boundaries_across_blanks() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         for marker in [": term", "   ~ term", "    ~ term", "    : term"] {
             for (prefix, gap) in [
@@ -1421,14 +1543,16 @@ fn reflow_respects_definition_term_boundaries_across_blanks() {
                 } else {
                     input.replace("quite long", "quite\n    long")
                 };
-                verify_narrow_footnote(flavor, &input, &expected);
+                cases.narrow_footnote(flavor, &input, &expected);
             }
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_protects_lazy_footnote_terms_and_titles() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         for marker in ["===", "---", ": term", "   : term", "~ term", " ===", ":term"] {
             let input = format!(
@@ -1441,13 +1565,15 @@ fn reflow_protects_lazy_footnote_terms_and_titles() {
             if matches!(marker, " ===" | ":term") {
                 expected = expected.replace("quite long", "quite\n    long");
             }
-            verify_narrow_footnote(flavor, &input, &expected);
+            cases.narrow_footnote(flavor, &input, &expected);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_multiline_titles_in_narrow_footnotes() {
+    let mut cases = ReflowCases::default();
     for opener in ["[a]", "![a]"] {
         for (start, end) in [("\"", "\""), ("'", "'"), ("(", ")"), ("\n    \"", "\"")] {
             let input = format!(
@@ -1455,13 +1581,15 @@ fn reflow_preserves_multiline_titles_in_narrow_footnotes() {
                 space = if start.starts_with('\n') { "" } else { " " }
             );
             let expected = input.replace("This is quite long", "This is quite\n    long");
-            verify_narrow_footnote("standard", &input, &expected);
+            cases.narrow_footnote("standard", &input, &expected);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_finds_mkdocs_abbreviations_after_headings_and_rules() {
+    let mut cases = ReflowCases::default();
     for prefix in [
         "Heading\n---\n- ",
         "Heading\n===\n- ",
@@ -1480,7 +1608,7 @@ fn reflow_finds_mkdocs_abbreviations_after_headings_and_rules() {
     ] {
         let input = format!("{prefix}*[New York]: NYC\n\nText[^x].\n\n[^x]: I visited New York\n");
         let expected = input.replace("visited New", "visited\n    New");
-        verify_narrow_footnote("mkdocs", &input, &expected);
+        cases.narrow_footnote("mkdocs", &input, &expected);
     }
     for prefix in [
         "Heading\n ===\n- ",
@@ -1491,12 +1619,14 @@ fn reflow_finds_mkdocs_abbreviations_after_headings_and_rules() {
     ] {
         let input = format!("{prefix}*[New York]: NYC\n\nText[^x].\n\n[^x]: I visited New York\n");
         let expected = input.replace("visited New York", "visited New\n    York");
-        verify_narrow_footnote("mkdocs", &input, &expected);
+        cases.narrow_footnote("mkdocs", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_uses_python_word_boundaries_for_mkdocs_abbreviations() {
+    let mut cases = ReflowCases::default();
     // Some combining marks have the Unicode Alphabetic property, but
     // Python treats only letters, numbers and underscores as word characters.
     for (prose, wrapped) in [
@@ -1512,13 +1642,15 @@ fn reflow_uses_python_word_boundaries_for_mkdocs_abbreviations() {
     ] {
         for name in ["New York", "New\nYork"] {
             let input = format!("Text[^x].\n\n[^x]: {prose}\n\n*[{name}]: name\n");
-            verify_narrow_footnote("mkdocs", &input, &input.replace(prose, wrapped));
+            cases.narrow_footnote("mkdocs", &input, &input.replace(prose, wrapped));
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_recognizes_mkdocs_definition_list_bodies() {
+    let mut cases = ReflowCases::default();
     for prefix in [
         "term\n: ",
         "term\n   :   ",
@@ -1531,17 +1663,19 @@ fn reflow_recognizes_mkdocs_definition_list_bodies() {
     ] {
         let input = format!("{prefix}*[New York]: NYC\n\nSee[^1].\n\n[^1]: Visit the New York office.\n");
         let expected = input.replace("the New", "the\n    New");
-        verify_narrow_footnote("mkdocs", &input, &expected);
+        cases.narrow_footnote("mkdocs", &input, &expected);
     }
     for prefix in [": ", "term\n:", "term\n    : ", "term\n~ ", "- term\n    : "] {
         let input = format!("{prefix}*[New York]: NYC\n\nSee[^1].\n\n[^1]: Visit the New York office.\n");
         let expected = input.replace("New York office.", "New\n    York office.");
-        verify_narrow_footnote("mkdocs", &input, &expected);
+        cases.narrow_footnote("mkdocs", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_requires_a_compatible_multiline_table_closer() {
+    let mut cases = ReflowCases::default();
     for gap in ["", ">\n", "> >\n", "\n"] {
         let input = format!("> > ---- ----\n[^1]: Example footnote\n{gap}---- ----\n");
         let expected = if matches!(gap, ">\n" | "\n") {
@@ -1549,7 +1683,7 @@ fn reflow_requires_a_compatible_multiline_table_closer() {
         } else {
             input.clone()
         };
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
     for flavor in ["pandoc", "quarto"] {
         for closer in ["> - - -", "> > - - -", "- - -", "> - - -\n\n- - -"] {
@@ -1563,46 +1697,54 @@ fn reflow_requires_a_compatible_multiline_table_closer() {
                     .replace("that should", "that\nshould")
                     .replace("a number", "a\n    number")
             };
-            verify_footnote_width(flavor, &input, &expected, 30);
+            cases.footnote_width(flavor, &input, &expected, 30);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_a_table_immediately_after_the_first_heading() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         let table = "# Heading\nKey   Meaning\n----- -------------------\n[^1]: Example footnote\n";
-        verify_narrow_footnote(flavor, table, table);
+        cases.narrow_footnote(flavor, table, table);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_recognizes_a_headerless_table_opening_a_quote() {
+    let mut cases = ReflowCases::default();
     for (open, close) in [("> ", "> "), ("> > ", "> "), ("> ", "")] {
         let input =
             format!("{open}----- -------------------\n[^1]: Example footnote\n{close}----- -------------------\n");
-        verify_narrow_footnote("pandoc", &input, &input);
+        cases.narrow_footnote("pandoc", &input, &input);
     }
     for end in ["", "\n> ----- -------------------\n", "> > ----- -------------------\n"] {
         let input = format!("> ----- -------------------\n[^1]: Example footnote\n{end}");
         let expected = input.replace("Example footnote", "Example\n    footnote");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_tables_after_nested_thematic_breaks() {
+    let mut cases = ReflowCases::default();
     for rule in ["> ***", "- ***", "1. ___", "> ---", "> > _ _ _", "> * * *", "- > * * *"] {
         let input = format!(
             "Text[^x]\n\n[^x]: Hi.\n\n    {rule}\n    Category Earnings\n    -------- --------\n    Software Millions\n\n    This is quite long\n"
         );
         let expected = input.replace("This is quite long", "This is quite\n    long");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_ends_mkdocs_abbreviation_names_at_the_first_delimiter() {
+    let mut cases = ReflowCases::default();
     for delimiter in ["] : [US]:1", "]: [US] :1", "]  : [US]:1"] {
         let input = format!("Text[^x].\n\n[^x]: Hello you New York city.\n\n*[New York{delimiter}\n");
         let expected = if delimiter.starts_with("]  ") {
@@ -1610,12 +1752,14 @@ fn reflow_ends_mkdocs_abbreviation_names_at_the_first_delimiter() {
         } else {
             input.replace("you New", "you\n    New")
         };
-        verify_narrow_footnote("mkdocs", &input, &expected);
+        cases.narrow_footnote("mkdocs", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_resolves_kramdown_fences_after_extension_blocks() {
+    let mut cases = ReflowCases::default();
     for prefix in ["", "---\nexample: |\n  ~~~\n---\n\n"] {
         for gap in ["", "\n"] {
             for fence in ["~~~", "```"] {
@@ -1623,23 +1767,27 @@ fn reflow_resolves_kramdown_fences_after_extension_blocks() {
                     "{prefix}{{::comment}}\n{fence}\n{{:/comment}}\n{gap}{fence}\nHere is a long line of code.\n{fence}\n{gap}A separate line of prose that still wraps.\n"
                 );
                 let expected = input.replace("prose that", "prose\nthat");
-                verify_footnote_width("kramdown", &input, &expected, 26);
+                cases.footnote_width("kramdown", &input, &expected, 26);
             }
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_the_footnote_list_after_a_literal_marker() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         let input = "See[^1].\n\n[^1]: \\verb+x+\n\n    - Consider case (a) before choosing an answer.\n\n    This is quite long\n";
         let expected = input.replace("This is quite long", "This is quite\n    long");
-        verify_narrow_footnote(flavor, input, &expected);
+        cases.narrow_footnote(flavor, input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_math_around_an_apparent_fence() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         for (body, math) in [
             (
@@ -1660,13 +1808,15 @@ fn reflow_preserves_math_around_an_apparent_fence() {
             if !math {
                 expected = expected.replace("four five six\n    $$", "four\n    five six $$");
             }
-            verify_narrow_footnote(flavor, &input, &expected);
+            cases.narrow_footnote(flavor, &input, &expected);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_list_continuations_that_start_footnote_definitions() {
+    let mut cases = ReflowCases::default();
     for flavor in ["standard", "mkdocs"] {
         for (start, end) in [
             ("Example[^x].", ""),
@@ -1677,13 +1827,15 @@ fn reflow_keeps_list_continuations_that_start_footnote_definitions() {
         ] {
             let input = format!("- {start}\n  [^x]: alpha beta gamma\n{end}\nSee[^y].\n\n[^y]: This is quite long\n");
             let expected = input.replace("This is quite long", "This is quite\n    long");
-            verify_narrow_footnote(flavor, &input, &expected);
+            cases.narrow_footnote(flavor, &input, &expected);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_the_mkdocs_term_before_an_extracted_note() {
+    let mut cases = ReflowCases::default();
     for suffix in ["", "\n\n    More.", "\n\n    ~~~\n    sample\n    ~~~"] {
         let input = format!(
             "Term[^1]\n\n[^1]: We like Alpha Beta people always.{suffix}\n\n: More text.\n\n    *[Alpha Beta]: AB\n"
@@ -1692,18 +1844,20 @@ fn reflow_keeps_the_mkdocs_term_before_an_extracted_note() {
             "We like Alpha Beta people always.",
             "We like\n    Alpha Beta\n    people always.",
         );
-        verify_narrow_footnote("mkdocs", &input, &expected);
+        cases.narrow_footnote("mkdocs", &input, &expected);
     }
     let input = "[^1]: We like Alpha Beta people always.\n\n: More text.\n\n    *[Alpha Beta]: AB\n";
     let expected = input.replace(
         "We like Alpha Beta people always.",
         "We like Alpha\n    Beta people\n    always.",
     );
-    verify_narrow_footnote("mkdocs", input, &expected);
+    cases.narrow_footnote("mkdocs", input, &expected);
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_mkdocs_container_blocks_and_wraps_independent_prose() {
+    let mut cases = ReflowCases::default();
     for (header, indent, wrapped) in [
         ("!!! note", "    ", "This sentence wraps onto\n    two lines."),
         (
@@ -1729,13 +1883,15 @@ fn reflow_preserves_mkdocs_container_blocks_and_wraps_independent_prose() {
             );
             let input = format!("{block}This sentence wraps onto two lines.\n");
             let expected = format!("{block}{wrapped}\n");
-            verify_footnote_width("mkdocs", &input, &expected, 28);
+            cases.footnote_width("mkdocs", &input, &expected, 28);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_indented_code_in_mkdocs_admonitions() {
+    let mut cases = ReflowCases::default();
     for (header, indent) in [("!!! note", "        "), ("- List\n\n    !!! note", "            ")] {
         let input = format!(
             "{header}\n{indent}code with  needed    spaces here\n\nThis separate paragraph also needs to wrap correctly.\n"
@@ -1744,14 +1900,16 @@ fn reflow_preserves_indented_code_in_mkdocs_admonitions() {
             "This separate paragraph also needs to wrap correctly.",
             "This separate\nparagraph also needs\nto wrap correctly.",
         );
-        verify_narrow_footnote("mkdocs", &input, &expected);
+        cases.narrow_footnote("mkdocs", &input, &expected);
     }
     let input = "!!! note\n    Some ordinary words here.\n";
-    verify_narrow_footnote("mkdocs", input, "!!! note\n    Some ordinary\n    words here.\n");
+    cases.narrow_footnote("mkdocs", input, "!!! note\n    Some ordinary\n    words here.\n");
+    cases.run();
 }
 
 #[test]
 fn reflow_does_not_expose_numeric_markers_in_pandoc_lists() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         for marker in ["2.", "2)", "(2)", "2.0", "2nd"] {
             let input = format!("-  See panel (a) in figure {marker} More follows.\n\n- Next.\n");
@@ -1760,31 +1918,35 @@ fn reflow_does_not_expose_numeric_markers_in_pandoc_lists() {
             } else {
                 input.clone()
             };
-            verify_footnote_width(flavor, &input, &expected, 28);
+            cases.footnote_width(flavor, &input, &expected, 28);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_the_list_column_when_restoring_an_ordered_marker() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         let input = "-   alpha beta gamma delta 3. before choosing answer.\n\n    Here is a long second paragraph that needs wrapping.\n";
         let expected = input.replace(
             "second paragraph that needs wrapping.",
             "second\n    paragraph that needs\n    wrapping.",
         );
-        verify_footnote_width(flavor, input, &expected, 26);
-        verify_footnote_width(
+        cases.footnote_width(flavor, input, &expected, 26);
+        cases.footnote_width(
             flavor,
             "1.  in 2024. Then we should read and repeat the exercise.\n",
             "1.  in 2024. Then we\n    should read and repeat\n    the exercise.\n",
             26,
         );
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_nested_footnote_headings_and_wraps_list_and_quote_text() {
+    let mut cases = ReflowCases::default();
     for marker in ["- # ", "> # ", "- > ## ", "> - ### ", "- ", "> "] {
         let input = format!(
             "See[^x].\n\n[^x]: {marker}one two three four five six seven eight nine ten\n\n    Header |\n    --- |\n    First |\n\n    This is quite long\n"
@@ -1795,12 +1957,14 @@ fn reflow_keeps_nested_footnote_headings_and_wraps_list_and_quote_text() {
                 .replace("four five", "four\n    five")
                 .replace("eight nine", "eight\n    nine");
         }
-        verify_narrow_footnote("standard", &input, &expected);
+        cases.narrow_footnote("standard", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_apparent_footnotes_inside_pandoc_inline_literals() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         for (start, end) in [
             ("Use this syntax: `", "`."),
@@ -1811,24 +1975,26 @@ fn reflow_keeps_apparent_footnotes_inside_pandoc_inline_literals() {
             for eol in ["\n", "\r\n"] {
                 let input = format!("{start}\n[^x]: alpha beta gamma\n{end}\n\nSee[^y].\n\n[^y]: This is quite long\n");
                 let expected = input.replace("This is quite long", "This is quite\n    long");
-                verify_narrow_footnote(flavor, &input.replace('\n', eol), &expected.replace('\n', eol));
+                cases.narrow_footnote(flavor, &input.replace('\n', eol), &expected.replace('\n', eol));
             }
         }
         for start in ["Use this syntax: `", "See [a](<url"] {
             let input = format!("{start}\n[^x]: alpha beta gamma\nend.\n");
             let expected = input.replace("alpha beta gamma", "alpha beta\n    gamma");
-            verify_narrow_footnote(flavor, &input, &expected);
+            cases.narrow_footnote(flavor, &input, &expected);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_apparent_footnotes_inside_display_math() {
+    let mut cases = ReflowCases::default();
     for flavor in ["standard", "pandoc"] {
         for (start, end) in [("$$", "$$"), (r"\[", r"\]")] {
             let input = format!("{start}\n[^x]: alpha beta gamma\n{end}\n\nSee[^y].\n\n[^y]: This is quite long\n");
             let expected = input.replace("This is quite long", "This is quite\n    long");
-            verify_reflow_with(
+            cases.reflow_with(
                 flavor,
                 &[(&input, &expected)],
                 &[
@@ -1838,9 +2004,9 @@ fn reflow_keeps_apparent_footnotes_inside_display_math() {
                 ],
             );
             if start == "$$" {
-                verify_narrow_footnote(flavor, &input, &expected);
+                cases.narrow_footnote(flavor, &input, &expected);
             } else {
-                verify_narrow_footnote(
+                cases.narrow_footnote(
                     flavor,
                     &input,
                     &expected.replace("alpha beta gamma", "alpha beta\n    gamma"),
@@ -1851,13 +2017,15 @@ fn reflow_keeps_apparent_footnotes_inside_display_math() {
             let input =
                 format!("See[^x].\n\n[^x]: {start}\n    alpha beta gamma delta\n    $$\n\n    This is quite long\n");
             let expected = input.replace("This is quite long", "This is quite\n    long");
-            verify_narrow_footnote(flavor, &input, &expected);
+            cases.narrow_footnote(flavor, &input, &expected);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_marker_line_code_and_headings_beside_a_table() {
+    let mut cases = ReflowCases::default();
     for first in [
         "    code goes here and more    code",
         "     code goes here and more    code\n        code   continuation",
@@ -1870,12 +2038,14 @@ fn reflow_preserves_marker_line_code_and_headings_beside_a_table() {
         let expected = input
             .replace("This is quite long", "This is quite\n    long")
             .replace("a long example.", "a long\n    example.");
-        verify_footnote_width("standard", &input, &expected, 20);
+        cases.footnote_width("standard", &input, &expected, 20);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_mkdocs_container_headers_beside_a_footnote_table() {
+    let mut cases = ReflowCases::default();
     for header in [
         "!!! warning \"Warning for many people\"",
         "??? warning \"Warning for many people\"",
@@ -1887,31 +2057,191 @@ fn reflow_preserves_mkdocs_container_headers_beside_a_footnote_table() {
             "See[^x].\n\n[^x]: Intro\n\n    Header |\n    --- |\n    First |\n\n    {header}\n        Body.\n\n    This is quite long\n"
         );
         let expected = input.replace("This is quite long", "This is quite\n    long");
-        verify_footnote_width("mkdocs", &input, &expected, 20);
+        cases.footnote_width("mkdocs", &input, &expected, 20);
     }
+    cases.run();
 }
 
 #[test]
-fn reflow_distinguishes_unclosed_inline_tags_from_raw_blocks_before_notes() {
+fn reflow_preserves_raw_elements_until_their_closing_tag_or_end_of_file() {
+    let mut cases = ReflowCases::default();
     let prose = "This ordinary paragraph is much longer than forty columns and should wrap.";
     for tag in ["script", "textarea", "pre", "style"] {
         for suffix in ["", "\n[^1]: Short note.\n"] {
             let input = format!("The <{tag}> tag is discussed here.\n\n{prose}\n{suffix}");
-            let expected = input.replace("longer than", "longer\nthan");
-            verify_footnote_width("standard", &input, &expected, 40);
+            // The browser reads the following paragraph as part of the element.
+            cases.footnote_width("standard", &input, &input, 40);
+            for mention in [format!("`<{tag}>`"), format!("\\<{tag}>")] {
+                let plain = format!("The {mention} tag is discussed here.\n\n{prose}\n{suffix}");
+                let expected = plain.replace("longer than", "longer\nthan");
+                cases.footnote_width("standard", &plain, &expected, 40);
+            }
             let block = format!("<{tag}>\n\n{prose}\n{suffix}");
-            verify_footnote_width("standard", &block, &block, 40);
+            cases.footnote_width("standard", &block, &block, 40);
         }
         let input = format!(
             "The <{tag}> tag is discussed here.\n\n{prose}\n\n[^1]: Short note.\n\n<{tag}>\n    Very long   raw text with trailing whitespace.   \n</{tag}>\n"
         );
-        let expected = input.replace("longer than", "longer\nthan");
-        verify_footnote_width("standard", &input, &expected, 40);
+        cases.footnote_width("standard", &input, &input, 40);
     }
+    cases.run();
+}
+
+#[test]
+fn a_raw_element_can_continue_into_another_rendered_footnote() {
+    let mut cases = ReflowCases::default();
+    let long = "alpha beta gamma delta epsilon zeta eta theta";
+    for flavor in ["standard", "mkdocs", "pandoc"] {
+        for tag in ["textarea", "script", "style"] {
+            for slash in ["", "/"] {
+                let open = format!("[^1]: x <{tag}{slash}> {long}");
+                let other = format!("[^2]: {long}");
+                // The second definition can be the first note in the output.
+                for input in [
+                    format!("A.[^1] B.[^2]\n\n{open}\n\n{other}\n"),
+                    format!("A.[^1] B.[^2]\n\n{other}\n\n{open}\n"),
+                ] {
+                    cases.footnote_width(flavor, &input, &input, 40);
+                }
+                let closed = format!("A.[^1] B.[^2]\n\n{open} </{tag}>\n\n{other}\n");
+                let expected = closed.replace(&other, "[^2]: alpha beta gamma delta epsilon\n    zeta eta theta");
+                cases.footnote_width(flavor, &closed, &expected, 40);
+            }
+        }
+    }
+    cases.run();
+}
+
+#[test]
+fn a_raw_text_child_of_pre_can_swallow_the_next_footnote() {
+    let mut cases = ReflowCases::default();
+    let long = "[^2]: alpha beta gamma delta epsilon zeta eta theta";
+    let wrapped = "[^2]: alpha beta gamma delta epsilon\n    zeta eta theta";
+    for tag in ["textarea", "script", "style"] {
+        for parent in ["<pre>", "<pre><pre>"] {
+            let open = format!("[^1]: {parent}<{tag}>");
+            for input in [
+                format!("A.[^1] B.[^2]\n\n{open}\n{long}\n"),
+                format!("A.[^1] B.[^2]\n\n{long}\n{open}\n"),
+                format!("A.[^1] B.[^2]\n\n{open}</pre>\n{long}\n"),
+            ] {
+                cases.footnote_width("pandoc", &input, &input, 40);
+            }
+            // Only a pre element remains when the first note ends.
+            let closed = format!("A.[^1] B.[^2]\n\n{open}</{tag}>\n{long}\n");
+            cases.footnote_width("pandoc", &closed, &closed.replace(long, wrapped), 40);
+        }
+    }
+    cases.run();
+}
+
+#[test]
+fn a_tag_in_inline_code_inside_a_pre_does_not_claim_another_note() {
+    let mut cases = ReflowCases::default();
+    let long = "[^2]: alpha beta gamma delta epsilon zeta eta theta";
+    let wrapped = "[^2]: alpha beta gamma delta epsilon\n    zeta eta theta";
+    let input = format!("A.[^1] B.[^2]\n\n[^1]: x <pre>`<textarea>`\n\n{long}\n");
+    cases.footnote_width("pandoc", &input, &input.replace(long, wrapped), 40);
+    cases.run();
+}
+
+#[test]
+fn an_outer_raw_element_cannot_hide_a_tag_in_a_moved_note() {
+    let mut cases = ReflowCases::default();
+    let note = "[^2]: alpha beta gamma delta epsilon zeta eta theta";
+    for flavor in ["standard", "mkdocs", "pandoc"] {
+        for (start, end) in [("<textarea>", "</textarea>"), ("<!--", "-->")] {
+            if flavor == "pandoc" && start == "<!--" {
+                // A Pandoc comment can include the apparent definition.
+                continue;
+            }
+            let input = format!("A.[^1] B.[^2]\n\nx {start}\n\n[^1]: x <textarea>\n\ny {end}\n\n{note}\n");
+            cases.footnote_width(flavor, &input, &input, 40);
+        }
+    }
+    cases.run();
+}
+
+#[test]
+fn a_quote_in_a_list_does_not_join_math_across_items() {
+    let mut cases = ReflowCases::default();
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    for flavor in ["standard", "mkdocs"] {
+        for indent in ["  ", "    "] {
+            let input = format!("x <textarea>\n\n- a\n{indent}> Price $5\n- </textarea> tail y$\n\n{long}\n");
+            cases.footnote_width(flavor, &input, &input.replace("to need", "to\nneed"), 40);
+        }
+    }
+    cases.run();
+}
+
+#[test]
+fn a_reader_without_footnotes_can_render_an_opening_tag_in_place() {
+    let mut cases = ReflowCases::default();
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    for flavor in ["standard", "mkdocs"] {
+        for tag in ["pre", "textarea", "style", "script"] {
+            let input = format!("A.[^1]\n\n[^1]: x <{tag}>\n\n{long}\n");
+            cases.footnote_width(flavor, &input, &input, 40);
+        }
+    }
+    cases.run();
+}
+
+#[test]
+fn a_container_end_can_close_pre_but_cannot_close_a_textarea() {
+    let mut cases = ReflowCases::default();
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    for prefix in ["# x ", "> x ", "- x ", "## ", "> A\n>\n> ", "- A\n\n    "] {
+        for tag in ["pre", "textarea", "style", "script"] {
+            let input = format!("{prefix}<{tag}>\n\n{long}\n");
+            let expected = if tag == "pre" {
+                input.replace("to need", "to\nneed")
+            } else {
+                input.clone()
+            };
+            cases.footnote_width("standard", &input, &expected, 40);
+        }
+    }
+    // The textarea consumes the closing blockquote as text.
+    let nested = format!("> x <pre><textarea>\n\n</textarea>\n\n{long}\n");
+    cases.footnote_width("standard", &nested, &nested, 40);
+    let outside = format!("> A\n>\n<pre>\n\n{long}\n");
+    cases.footnote_width("standard", &outside, &outside, 40);
+    let input = format!("# x <pre>\n\n{long}\n");
+    cases.footnote_width("pandoc", &input, &input, 40);
+    cases.run();
+}
+
+#[test]
+fn a_new_quote_separates_math_on_either_side_of_its_marker() {
+    let mut cases = ReflowCases::default();
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    for body in [
+        "text\n> \\[a </textarea> b\\]",
+        "\\[a </textarea> b\\]\n> quote",
+        "> text\n> > \\[a </textarea> b\\]",
+        "text\n> \\[a\n> </textarea> b\\]",
+        "> \\[a\n> > </textarea> b\\]",
+        "text\n> \\begin{a}foo </textarea> bar\\end{a}",
+    ] {
+        let prefix = format!("<textarea/>x\n\n{body}\n\n{long}\n\n</textarea>\n\n");
+        let input = format!("{prefix}{long}\n");
+        let expected = format!("{prefix}{}\n", long.replace("to need", "to\nneed"));
+        cases.footnote_width("mkdocs", &input, &expected, 40);
+    }
+    for body in ["Price $5\n> </textarea> tail y$", "> Price $5\n> > </textarea> tail y$"] {
+        let input = format!("<textarea/>x\n\n{body}\n\n{long}\n");
+        let expected = input.replace("to need", "to\nneed");
+        cases.footnote_width("mkdocs", &input, &expected, 40);
+        cases.footnote_width("pandoc", &input, &input, 40);
+    }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_quoted_blocks_independent_of_footnotes() {
+    let mut cases = ReflowCases::default();
     let prose = "This is an example of a long paragraph which is very long and should wrap normally into two lines.";
     let note = "Text.[^1]\n\n[^1]: Note.\n";
     for flavor in ["standard", "pandoc"] {
@@ -1923,15 +2253,17 @@ fn reflow_keeps_quoted_blocks_independent_of_footnotes() {
                 &format!("> - {prose}"),
                 &format!("> - {}", prose.replace("wrap normally", "wrap\n>   normally")),
             );
-            verify_footnote_width(flavor, &input, &expected, 80);
+            cases.footnote_width(flavor, &input, &expected, 80);
         }
         let nested = format!("{note}\n    > - <pre>{prose}</pre>\n\n    > - ## {prose}\n");
-        verify_footnote_width(flavor, &nested, &nested, 80);
+        cases.footnote_width(flavor, &nested, &nested, 80);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_raw_html_inside_quoted_lists() {
+    let mut cases = ReflowCases::default();
     let prose = "This is an example of a long paragraph which is very long and should wrap normally into two lines.";
     for prefix in ["> ", "> - ", "- Outer\n\n  > - "] {
         for (start, end) in [
@@ -1941,29 +2273,33 @@ fn reflow_keeps_raw_html_inside_quoted_lists() {
             ("<!-- ", " -->"),
         ] {
             let input = format!("{prefix}{start}{prose}{end}\n");
-            verify_footnote_width("standard", &input, &input, 80);
+            cases.footnote_width("standard", &input, &input, 80);
         }
     }
     let input = format!("> - {prose}\n");
-    verify_footnote_width(
+    cases.footnote_width(
         "standard",
         &input,
         &input.replace("wrap normally", "wrap\n>   normally"),
         80,
     );
+    cases.run();
 }
 
 #[test]
 fn reflow_protects_only_the_note_paragraph_with_an_indented_span() {
+    let mut cases = ReflowCases::default();
     for marker in ["[^x]: ", "[^x]:\n    "] {
         let input = format!("Text[^x].\n\n{marker}The `foo\n      bar` here.\n\n    Three. Four.\n");
         let expected = input.replace("Three. Four.", "Three.\n    Four.");
-        verify_inline_reflow("pandoc", &[(&input, &expected)]);
+        cases.inline_reflow("pandoc", &[(&input, &expected)]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_pandoc_blocks_and_inline_spans_after_a_lazy_closer() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         for fence in ["", "    > ~~~\n    > code\n    ~~~\n\n"] {
             for block in [
@@ -1977,14 +2313,16 @@ fn reflow_keeps_pandoc_blocks_and_inline_spans_after_a_lazy_closer() {
                 let expected = input
                     .replace("Three. Four.", "Three.\n    Four.")
                     .replace("One. Two.", "One.\n    Two.");
-                verify_inline_reflow(flavor, &[(&input, &expected)]);
+                cases.inline_reflow(flavor, &[(&input, &expected)]);
             }
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_mkdocs_headings_and_terms_that_resemble_notes() {
+    let mut cases = ReflowCases::default();
     for marker in [
         "===",
         "---",
@@ -2001,25 +2339,29 @@ fn reflow_preserves_mkdocs_headings_and_terms_that_resemble_notes() {
         if matches!(marker, " ===" | ":term" | "~ definition" | "\n: definition") {
             expected = expected.replace("world dear", "world\n    dear");
         }
-        verify_narrow_footnote("mkdocs", &input, &expected);
+        cases.narrow_footnote("mkdocs", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_classifies_raw_blocks_after_a_lazy_fence_closer() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         for (start, end) in [("<pre>", "</pre>"), ("\\begin{verbatim}", "\\end{verbatim}")] {
             let input = format!(
                 "See[^1].\n\n[^1]: Intro\n\n    > ~~~\n    > code\n    ~~~\n\n    {start}\n    one two three four five six\n    {end}\n\n    This is quite long\n"
             );
             let expected = input.replace("This is quite long", "This is quite\n    long");
-            verify_narrow_footnote(flavor, &input, &expected);
+            cases.narrow_footnote(flavor, &input, &expected);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_resolves_mkdocs_definitions_at_the_parsed_margin() {
+    let mut cases = ReflowCases::default();
     for prefix in [
         "- Title\n\n    ",
         "!!! note\n    ",
@@ -2029,7 +2371,7 @@ fn reflow_resolves_mkdocs_definitions_at_the_parsed_margin() {
     ] {
         let input = format!("{prefix}*[New York]: NYC\n\nSee[^1].\n\n[^1]: Visit the New York office.\n");
         let expected = input.replace("the New", "the\n    New");
-        verify_narrow_footnote("mkdocs", &input, &expected);
+        cases.narrow_footnote("mkdocs", &input, &expected);
     }
     for prefix in [
         "    ",
@@ -2040,12 +2382,14 @@ fn reflow_resolves_mkdocs_definitions_at_the_parsed_margin() {
     ] {
         let input = format!("{prefix}*[New York]: NYC\n\nSee[^1].\n\n[^1]: Visit the New York office.\n");
         let expected = input.replace("New York office.", "New\n    York office.");
-        verify_narrow_footnote("mkdocs", &input, &expected);
+        cases.narrow_footnote("mkdocs", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_distinguishes_inline_examples_from_mkdocs_definition_starts() {
+    let mut cases = ReflowCases::default();
     for (first, name) in [
         ("A *[link](url)*", true),
         ("*[\\link](url)*", true),
@@ -2057,12 +2401,14 @@ fn reflow_distinguishes_inline_examples_from_mkdocs_definition_starts() {
         } else {
             input.replace("New York office.", "New\n    York office.")
         };
-        verify_narrow_footnote("mkdocs", &input, &expected);
+        cases.narrow_footnote("mkdocs", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_moves_a_table_with_its_list_marker_even_with_a_separate_note() {
+    let mut cases = ReflowCases::default();
     let source = "-   This list item has prose that is clearly longer than forty columns.";
     let fixed = "- This list item has prose that is\n  clearly longer than forty columns.";
     let sibling = "This separate paragraph also needs to wrap correctly.\n";
@@ -2077,7 +2423,7 @@ fn reflow_moves_a_table_with_its_list_marker_even_with_a_separate_note() {
                 let input = format!("{prefix}{source}\n\n{}{note}{sibling}", table("    "));
                 let body = fixed.replace('\n', &format!("\n{indent}"));
                 let expected = format!("{prefix}{body}\n\n{}{note}{wrapped}", table("  "));
-                verify_footnote_width(flavor, &input, &expected, 40);
+                cases.footnote_width(flavor, &input, &expected, 40);
             }
             let marker_table = "-   | A | B |\n    |---|---|\n    | 1 | 2 |\n\n";
             let input = format!(
@@ -2086,20 +2432,22 @@ fn reflow_moves_a_table_with_its_list_marker_even_with_a_separate_note() {
             let expected = format!(
                 "{marker_table}    This list item has prose that is\n    clearly longer than forty columns.\n{note}{wrapped}"
             );
-            verify_footnote_width(flavor, &input, &expected, 40);
+            cases.footnote_width(flavor, &input, &expected, 40);
             let input = format!("{source}\n\n    ~~~txt\n    a    b\n    ~~~\n{note}{sibling}");
             let expected = format!("{fixed}\n\n  ~~~txt\n  a    b\n  ~~~\n{note}{wrapped}");
-            verify_footnote_width(flavor, &input, &expected, 40);
+            cases.footnote_width(flavor, &input, &expected, 40);
         }
         let note = format!(
             "Text.[^2]\n\n[^2]: Item\n\n    {source}\n\n        | A | B |\n        |---|---|\n        | 1 | 2 |\n\n"
         );
-        verify_footnote_width(flavor, &format!("{note}{sibling}"), &format!("{note}{wrapped}"), 40);
+        cases.footnote_width(flavor, &format!("{note}{sibling}"), &format!("{note}{wrapped}"), 40);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_distinguishes_pandoc_table_cells_from_notes() {
+    let mut cases = ReflowCases::default();
     for table in [
         "Key   Meaning\n----- -------------------\n[^1]: Example footnote\n",
         "----- -------------------\n[^1]: Example footnote\n----- -------------------\n",
@@ -2108,21 +2456,25 @@ fn reflow_distinguishes_pandoc_table_cells_from_notes() {
         let input = format!("{table}\n[^2]: Example footnote\n");
         let expected = format!("{table}\n[^2]: Example\n    footnote\n");
         for flavor in ["pandoc", "quarto"] {
-            verify_narrow_footnote(flavor, &input, &expected);
+            cases.narrow_footnote(flavor, &input, &expected);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_the_whole_mkdocs_span_around_abbreviation_examples() {
+    let mut cases = ReflowCases::default();
     let span = "Run `echo \"a    b\" and some more words\n  then *[ABC]: title`\n";
     let input = format!("{span}\nThis is quite long indeed.\n");
     let expected = format!("{span}\nThis is quite long\nindeed.\n");
-    verify_narrow_footnote("mkdocs", &input, &expected);
+    cases.narrow_footnote("mkdocs", &input, &expected);
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_soft_breaks_in_multiline_mkdocs_names() {
+    let mut cases = ReflowCases::default();
     for definition in [
         "*[New\nYork]: NYC",
         "    *[New\n    York]: NYC",
@@ -2130,14 +2482,16 @@ fn reflow_preserves_soft_breaks_in_multiline_mkdocs_names() {
     ] {
         let input = format!("See[^x].\n\n[^x]: We saw New York today.\n\n{definition}\n");
         let expected = input.replace("saw New", "saw\n    New");
-        verify_narrow_footnote("mkdocs", &input, &expected);
+        cases.narrow_footnote("mkdocs", &input, &expected);
         let matching = input.replace("New York today.", "New\n    York today.");
-        verify_narrow_footnote("mkdocs", &matching, &matching);
+        cases.narrow_footnote("mkdocs", &matching, &matching);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_quoted_table_dividers_with_lazy_footnote_rows() {
+    let mut cases = ReflowCases::default();
     for (header, rule) in [
         ("> ", "> "),
         (">> ", ">> "),
@@ -2149,17 +2503,19 @@ fn reflow_preserves_quoted_table_dividers_with_lazy_footnote_rows() {
             "See[^x].\n\n[^x]: Hi.\n\n    {header}Category Earnings\n    {rule}-------- --------\n    Software Millions\n\n    This is quite long\n"
         );
         let expected = input.replace("This is quite long", "This is quite\n    long");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
     for rule in [">> -------- --------", "> ---", "---", "> - | -"] {
         let input = format!("See[^x].\n\n[^x]: Hi.\n\n    > Name Cost\n    {rule}\n    Software Millions\n");
         let expected = input.replace("Software Millions", "Software\n    Millions");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_mkdocs_destinations_across_apparent_hard_breaks() {
+    let mut cases = ReflowCases::default();
     for (start, end) in [
         ("[x](/a", "end)"),
         ("![x](/a", "end)"),
@@ -2171,12 +2527,14 @@ fn reflow_preserves_mkdocs_destinations_across_apparent_hard_breaks() {
         let input =
             format!("Text[^x].\n\n[^x]: {start}  \n    some words here  \n    {end}\n\n    This is quite long\n");
         let expected = input.replace("This is quite long", "This is quite\n    long");
-        verify_narrow_footnote("mkdocs", &input, &expected);
+        cases.narrow_footnote("mkdocs", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_defined_mkdocs_phrases_together_in_footnotes() {
+    let mut cases = ReflowCases::default();
     for (body, wrapped) in [
         ("This is Open Source", "This is\n    Open Source"),
         ("This is Open Source Tools", "This is\n    Open Source Tools"),
@@ -2190,21 +2548,23 @@ fn reflow_keeps_defined_mkdocs_phrases_together_in_footnotes() {
         let expected = input
             .replace(body, wrapped)
             .replace("This is quite long", "This is quite\n    long");
-        verify_narrow_footnote("mkdocs", &input, &expected);
+        cases.narrow_footnote("mkdocs", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_ignores_only_structural_quote_markers_before_mkdocs_phrases() {
+    let mut cases = ReflowCases::default();
     let tail = "\n\n[^1]: Note.\n\n*[Hyper Text]: Title\n*[Text appears]: Overlap\n";
     for (prefix, continuation) in [("> ", "> "), ("> > ", "> > "), ("> - ", ">   ")] {
         let input = format!("{prefix}Several words come before the name Hyper Text appears here.{tail}");
         let expected =
             format!("{prefix}Several words come before the name\n{continuation}Hyper Text appears here.{tail}");
-        verify_footnote_width("mkdocs", &input, &expected, 40);
+        cases.footnote_width("mkdocs", &input, &expected, 40);
         let input = format!("{prefix}An example. Here is Hyper Text.{tail}");
         let expected = format!("{prefix}An example.\n{continuation}Here is Hyper Text.{tail}");
-        verify_reflow_with(
+        cases.reflow_with(
             "mkdocs",
             &[(&input, &expected)],
             &["MD013.reflow-mode=\"sentence-per-line\""],
@@ -2212,13 +2572,15 @@ fn reflow_ignores_only_structural_quote_markers_before_mkdocs_phrases() {
     }
     let input = format!("> Several words come > before the name Hyper Text appears here.{tail}");
     let expected = input.replace("name Hyper", "name\n> Hyper");
-    verify_footnote_width("mkdocs", &input, &expected, 40);
+    cases.footnote_width("mkdocs", &input, &expected, 40);
     let split = format!("> Several words come before a name Hyper Text appears here.{tail}");
-    verify_footnote_width("mkdocs", &split, &split, 40);
+    cases.footnote_width("mkdocs", &split, &split, 40);
+    cases.run();
 }
 
 #[test]
 fn reflow_recognizes_container_relative_mkdocs_abbreviations() {
+    let mut cases = ReflowCases::default();
     for prefix in [
         "    ",
         "    > ",
@@ -2235,94 +2597,108 @@ fn reflow_recognizes_container_relative_mkdocs_abbreviations() {
         let expected = input
             .replace("saw New", "saw\n    New")
             .replace("Example footnote", "Example\n    footnote");
-        verify_narrow_footnote("mkdocs", &input, &expected);
+        cases.narrow_footnote("mkdocs", &input, &expected);
     }
     for prefix in ["        ", "  ", "1) ", "~~~\n-     "] {
         let input = format!("Text[^1].\n\n[^1]: We saw New York today.\n\n{prefix}*[New York]: NYC\n");
         let expected = input.replace("New York today.", "New\n    York today.");
-        verify_narrow_footnote("mkdocs", &input, &expected);
+        cases.narrow_footnote("mkdocs", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_does_not_create_mkdocs_abbreviations_by_dedenting() {
+    let mut cases = ReflowCases::default();
     for spaces in ["  ", "      "] {
         let input = format!(
             "Text[^1].\n\n[^1]: We saw New York today.\n\n{spaces}*[New York]: NYC\n\n[^2]: Example footnote\n"
         );
-        verify_reflow_with(
+        cases.reflow_with(
             "mkdocs",
             &[(&input, &input)],
             &["MD013.reflow-mode=\"sentence-pack\"", "MD013.line-length=20"],
         );
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_mkdocs_abbreviation_examples_without_footnotes() {
+    let mut cases = ReflowCases::default();
     for prefix in [" ", "  ", "   ", ">  ", "This is quite long ", "> This is quite long "] {
         let input = format!("{prefix}*[New York]: NYC\n\nNew York\n\nThis is quite long indeed.\n");
         let expected = input.replace("long indeed.", "long\nindeed.");
-        verify_footnote_width("mkdocs", &input, &expected, 20);
+        cases.footnote_width("mkdocs", &input, &expected, 20);
     }
     let input = "We saw New York today.\n\n  *[New York]: NYC\n";
-    verify_reflow_with("mkdocs", &[(input, input)], &["MD013.reflow-mode=\"sentence-pack\""]);
+    cases.reflow_with("mkdocs", &[(input, input)], &["MD013.reflow-mode=\"sentence-pack\""]);
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_split_mkdocs_abbreviation_names_split() {
+    let mut cases = ReflowCases::default();
     for prefix in ["", "> ", "This is quite long ", "Use *[one] or "] {
         let input = format!("{prefix}*[New\nYork]: NYC\n\nNew York\n");
-        verify_reflow_with("mkdocs", &[(&input, &input)], &["MD013.line-length=20"]);
+        cases.reflow_with("mkdocs", &[(&input, &input)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_excludes_inline_mkdocs_html_from_footnote_wrapping() {
+    let mut cases = ReflowCases::default();
     for (tag, mode) in [("div", "span"), ("p", "1"), ("summary", "span")] {
         let input = format!(
             "<{tag} markdown=\"{mode}\">\nUsage: `\n\n[^1]: Example footnote\n\n`\n</{tag}>\n\n[^2]: Example footnote\n"
         );
         let expected = input.replace("[^2]: Example footnote", "[^2]: Example\n    footnote");
-        verify_narrow_footnote("mkdocs", &input, &expected);
+        cases.narrow_footnote("mkdocs", &input, &expected);
     }
     let input = "<div markdown=\"block\">\n\n[^1]: Example footnote\n\n</div>\n";
-    verify_narrow_footnote(
+    cases.narrow_footnote(
         "mkdocs",
         input,
         &input.replace("Example footnote", "Example\n    footnote"),
     );
+    cases.run();
 }
 
 #[test]
 fn reflow_matches_tex_closers_across_comments_and_blank_lines() {
+    let mut cases = ReflowCases::default();
     for closer in ["%\n", " % close\n", "% a\n% b\n", "\n% note\n ", "\n\n"] {
         let input =
             format!("\\begin{{alltt}}\n\n[^1]: Example footnote\n\n\\end{closer}{{alltt}}\n\n[^2]: Example footnote\n");
         let expected = input.replace("[^2]: Example footnote", "[^2]: Example\n    footnote");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
     for end in ["\\end\\%\n{alltt}", "\\end%\n{other}", "plain"] {
         let input = format!("\\begin{{alltt}}\n\n[^1]: Example footnote\n\n{end}\n");
-        verify_narrow_footnote(
+        cases.narrow_footnote(
             "pandoc",
             &input,
             &input.replace("Example footnote", "Example\n    footnote"),
         );
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_mkdocs_abbreviation_definitions() {
+    let mut cases = ReflowCases::default();
     for title in [" Open source software is open", "\n    Open source software is open"] {
         let input = format!("Text[^x].\n\n[^x]: Open Source\n\n    This is quite long\n\n*[Open Source]:{title}\n");
         let expected = input.replace("This is quite long", "This is quite\n    long");
-        verify_narrow_footnote("mkdocs", &input, &expected);
+        cases.narrow_footnote("mkdocs", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_tables_after_nested_pandoc_headings() {
+    let mut cases = ReflowCases::default();
     for heading in [
         "> # Heading",
         ">> # Heading",
@@ -2334,12 +2710,14 @@ fn reflow_preserves_tables_after_nested_pandoc_headings() {
             "See[^x].\n\n[^x]: Hi.\n\n    {heading}\n    Category Earnings\n    -------- --------\n    Software Millions\n\n    This is quite long\n"
         );
         let expected = input.replace("This is quite long", "This is quite\n    long");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_list_continuations_after_footnote_tables() {
+    let mut cases = ReflowCases::default();
     for (marker, pad) in [("- item", "  "), ("1. item", "   ")] {
         let input = format!(
             "See[^x].\n\n[^x]: Title |\n    ---|---\n    Row | Data\n\n    {marker}\n\n    {pad}This is a long second paragraph in the list.\n\n    This last paragraph is long enough to need a break.\n"
@@ -2348,19 +2726,21 @@ fn reflow_keeps_list_continuations_after_footnote_tables() {
             "This last paragraph is long enough to need a break.",
             "This last paragraph is\n    long enough to need a\n    break.",
         );
-        verify_footnote_width("pandoc", &input, &expected, 30);
+        cases.footnote_width("pandoc", &input, &expected, 30);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_footnote_examples_in_outer_html() {
+    let mut cases = ReflowCases::default();
     for flavor in ["standard", "pandoc", "quarto", "mkdocs"] {
         for tag in ["pre", "script", "textarea", "style"] {
             let outer =
                 format!("<div><{tag}>\n\n[^1]: Example footnote\n\n[^2]: Example footnote\n\n</{tag}></div>\n\n");
             let input = format!("{outer}[^3]: Example footnote\n");
             let expected = format!("{outer}[^3]: Example\n    footnote\n");
-            verify_narrow_footnote(flavor, &input, &expected);
+            cases.narrow_footnote(flavor, &input, &expected);
         }
         for prefix in [
             "<div><pre></pre></div>",
@@ -2375,13 +2755,15 @@ fn reflow_preserves_footnote_examples_in_outer_html() {
             } else {
                 format!("{prefix}\n\n[^1]: Example\n    footnote\n")
             };
-            verify_narrow_footnote(flavor, &input, &expected);
+            cases.narrow_footnote(flavor, &input, &expected);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_footnote_examples_in_outer_tex() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         for (start, end) in [
             (r"\begin{verbatim}", r"\end{verbatim}"),
@@ -2395,13 +2777,15 @@ fn reflow_preserves_footnote_examples_in_outer_tex() {
             let outer = format!("{start}\n\n[^1]: Example footnote\n\n{end}\n\n");
             let input = format!("{outer}[^2]: Example footnote\n");
             let expected = format!("{outer}[^2]: Example\n    footnote\n");
-            verify_narrow_footnote(flavor, &input, &expected);
+            cases.narrow_footnote(flavor, &input, &expected);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_follows_the_outer_literal_across_footnote_examples() {
+    let mut cases = ReflowCases::default();
     for (first, nested, close, extra) in [
         ("<div><pre>", r"\begin{verbatim}", "</pre></div>", r"\end{verbatim}"),
         (r"\begin{verbatim}", "<div><pre>", r"\end{verbatim}", "</pre></div>"),
@@ -2410,12 +2794,14 @@ fn reflow_follows_the_outer_literal_across_footnote_examples() {
         let outer = format!("{first}\n\n{nested}\n\n[^1]: Example footnote\n\n{close}\n\n");
         let input = format!("{outer}[^2]: Example footnote\n\n{extra}\n");
         let expected = format!("{outer}[^2]: Example\n    footnote\n\n{extra}\n");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_ignores_literal_openers_in_metadata_code_and_separate_notes() {
+    let mut cases = ReflowCases::default();
     for (open, close) in [
         ("---\ntitle: \"<pre>\"\n---", "other"),
         (r"`\begin{x}`", r"\end{x}"),
@@ -2423,13 +2809,15 @@ fn reflow_ignores_literal_openers_in_metadata_code_and_separate_notes() {
     ] {
         let input = format!("{open}\n\n[^1]: Example footnote\n\n{close}\n");
         let expected = input.replace("Example footnote", "Example\n    footnote");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_counts_lazy_list_continuations_as_prose() {
-    verify_reflow_with(
+    let mut cases = ReflowCases::default();
+    cases.reflow_with(
         "standard",
         &[(
             "- First line\nNOTE: This line is very long and should wrap normally.\n",
@@ -2437,18 +2825,22 @@ fn reflow_counts_lazy_list_continuations_as_prose() {
         )],
         &["MD013.line-length=30", "MD013.reflow-mode='default'"],
     );
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_indented_pandoc_table_headers_with_their_rows() {
+    let mut cases = ReflowCases::default();
     let table = "Table[^x]\n\n[^x]: Hello.\n\n        Item    Price\n    -------- --------\n    Software Millions\n";
     let input = format!("{table}\n    This is quite long\n");
     let expected = format!("{table}\n    This is quite\n    long\n");
-    verify_narrow_footnote("pandoc", &input, &expected);
+    cases.narrow_footnote("pandoc", &input, &expected);
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_pandoc_tables_after_standalone_tex() {
+    let mut cases = ReflowCases::default();
     for header in [
         "\\vspace{3mm}\n    Category Earnings",
         "\\foo{hi}\n    Category Earnings",
@@ -2464,12 +2856,14 @@ fn reflow_keeps_pandoc_tables_after_standalone_tex() {
             format!("Table[^x]\n\n[^x]: Hello.\n\n    {header}\n    -------- --------\n    Software Millions\n");
         let input = format!("{table}\n    This is quite long\n");
         let expected = format!("{table}\n    This is quite\n    long\n");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_distinguishes_tex_headers_from_inline_commands() {
+    let mut cases = ReflowCases::default();
     for (prefix, body) in [
         ("\\foo{Header}", "Software Millions"),
         ("\\textbf{Hey}\n    Category Earnings", "Software\n    Millions"),
@@ -2483,24 +2877,28 @@ fn reflow_distinguishes_tex_headers_from_inline_commands() {
         let header = format!("Table[^x]\n\n[^x]: Hello.\n\n    {prefix}\n    -------- --------");
         let input = format!("{header}\n    Software Millions\n");
         let expected = format!("{header}\n    {body}\n");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_pandoc_table_rows_after_a_tex_environment() {
+    let mut cases = ReflowCases::default();
     for rule in ["-------- --------", "-----------------"] {
         let table = format!(
             "Table[^x]\n\n[^x]: Hello.\n\n    \\begin{{custom}}hi\\end{{custom}}\n    {rule}\n    Software Millions\n"
         );
         let input = format!("{table}\n    This is quite long\n");
         let expected = format!("{table}\n    This is quite\n    long\n");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_distinguishes_math_and_multiline_tex_from_table_headers() {
+    let mut cases = ReflowCases::default();
     for (header, rule, body) in [
         (
             "\\begin{equation}x\\end{equation}",
@@ -2531,12 +2929,14 @@ fn reflow_distinguishes_math_and_multiline_tex_from_table_headers() {
         let start = format!("Table[^x]\n\n[^x]: Hello.\n\n    {header}\n    {rule}\n");
         let input = format!("{start}    Software Millions\n");
         let expected = format!("{start}    {body}\n");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_resolves_tex_arguments_before_a_table_header() {
+    let mut cases = ReflowCases::default();
     for (command, header, table) in [
         (r"\par", "[Table]", false),
         (r"\par", "[Table]  Price", true),
@@ -2560,26 +2960,30 @@ fn reflow_resolves_tex_arguments_before_a_table_header() {
         } else {
             format!("{start}    Software\n    Millions\n")
         };
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_does_not_create_a_table_by_joining_footnote_lines() {
+    let mut cases = ReflowCases::default();
     for prefix in ["", "    \\par\n"] {
         let input = format!(
             "Table[^x]\n\n[^x]: Hello.\n\n{prefix}    A title\n    Price\n    -------- --------\n    Software Millions\n"
         );
         let expected = input.replace("Software Millions", "Software\n    Millions");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
     let input = "Table[^x]\n\n[^x]: Hello.\n\n    This text should wrap across several lines\n    {b}\n    -------- --------\n    Software Millions\n";
     let expected = "Table[^x]\n\n[^x]: Hello.\n\n    This text should\n    wrap across several\n    lines {b}\n    -------- --------\n    Software\n    Millions\n";
-    verify_narrow_footnote("pandoc", input, expected);
+    cases.narrow_footnote("pandoc", input, expected);
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_pandoc_line_blocks_and_following_tables() {
+    let mut cases = ReflowCases::default();
     for block in [
         "|",
         "| Total earnings",
@@ -2592,15 +2996,17 @@ fn reflow_preserves_pandoc_line_blocks_and_following_tables() {
             "See[^x].\n\n[^x]: Hello.\n\n    {block}\n    Category Earnings\n    -------- --------\n    Software Millions\n\n    Short. More.\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
     let input = "See[^x].\n\n[^x]: Hello.\n\n     | name\n\n    Short. More.\n";
     let expected = input.replace("Short. More.", "Short.\n    More.");
-    verify_inline_reflow("pandoc", &[(input, &expected)]);
+    cases.inline_reflow("pandoc", &[(input, &expected)]);
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_the_thematic_break_on_the_footnote_marker_line() {
+    let mut cases = ReflowCases::default();
     for marker in ["---", "    ---", "\t---", "----", "***", "___", "- - -", "* * *"] {
         let input = format!("See[^x].\n\n[^x]: {marker}\n    Hello. Again.\n\n    Short. More.\n");
         let expected = input
@@ -2609,18 +3015,20 @@ fn reflow_keeps_the_thematic_break_on_the_footnote_marker_line() {
         let heading = format!("See[^x].\n\n[^x]: {marker}\n    Hello. Again.\n    ---\n\n    Short. More.\n");
         let wrapped = heading.replace("Short. More.", "Short.\n    More.");
         for flavor in ["standard", "pandoc", "quarto", "mkdocs"] {
-            verify_inline_reflow(flavor, &[(&input, &expected), (&heading, &wrapped)]);
+            cases.inline_reflow(flavor, &[(&input, &expected), (&heading, &wrapped)]);
         }
     }
     for marker in ["--", "==="] {
         let input = format!("See[^x].\n\n[^x]: {marker}\n    Hello. Again.\n");
         let expected = format!("See[^x].\n\n[^x]: {marker} Hello.\n    Again.\n");
-        verify_inline_reflow("pandoc", &[(&input, &expected)]);
+        cases.inline_reflow("pandoc", &[(&input, &expected)]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_pandoc_metadata_inside_a_footnote() {
+    let mut cases = ReflowCases::default();
     for block in [
         "title: Hello World\n\n    ...",
         "title: Hello World\n    ...",
@@ -2630,18 +3038,20 @@ fn reflow_preserves_pandoc_metadata_inside_a_footnote() {
     ] {
         let input = format!("See[^x].\n\n[^x]: Hi.\n\n    ---\n    {block}\n\n    Short. More.\n");
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
     let first = "See[^x].\n\n[^x]: ---\n    title: Hello World\n    ...\n\n    Short. More.\n";
     let expected = first.replace("Short. More.", "Short.\n    More.");
-    verify_reflow_with("pandoc", &[(first, &expected)], &["MD013.line-length=20"]);
+    cases.reflow_with("pandoc", &[(first, &expected)], &["MD013.line-length=20"]);
     let input = "See[^x].\n\n[^x]: Hi.\n\n    ---\n\n    One. Two.\n\n    ---\n";
     let expected = input.replace("One. Two.", "One.\n    Two.");
-    verify_inline_reflow("pandoc", &[(input, &expected)]);
+    cases.inline_reflow("pandoc", &[(input, &expected)]);
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_tables_after_tex_overlays_and_dimensions() {
+    let mut cases = ReflowCases::default();
     for command in [
         r"\only<1>{Report}",
         r"\foo<2>",
@@ -2654,12 +3064,14 @@ fn reflow_preserves_tables_after_tex_overlays_and_dimensions() {
             "See[^x].\n\n[^x]: Hello.\n\n    {command}\n    Category Earnings\n    -------- --------\n    Software Millions\n\n    Short. More.\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_finds_independent_tex_after_unmatched_arguments() {
+    let mut cases = ReflowCases::default();
     for fragment in [
         r"\TeX [0,1)",
         r"\box [x",
@@ -2671,22 +3083,26 @@ fn reflow_finds_independent_tex_after_unmatched_arguments() {
             "See[^x].\n\n[^x]: {fragment}\n\n    \\parbox{{3cm}}{{\\obeylines\n\n    This is quite long\n\n    }}\n\n    Short. More.\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_raw_tex_after_a_pixel_dimension() {
+    let mut cases = ReflowCases::default();
     for command in [r"\kern2px{\obeylines", r"\raise10px{", r"\foo 10px{"] {
         let input =
             format!("See[^x].\n\n[^x]: {command}\n\n    Software Millions\n\n    }}\n\n    This is quite long\n");
         let expected = input.replace("This is quite long", "This is quite\n    long");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_literal_brackets_in_tex_options() {
+    let mut cases = ReflowCases::default();
     for command in [
         r"\newcommand{\x}[1][[]{",
         r"\mybox[title=[]{",
@@ -2699,12 +3115,14 @@ fn reflow_keeps_literal_brackets_in_tex_options() {
         let input =
             format!("See[^x].\n\n[^x]: {command}\n\n    Software Millions\n\n    }}\n\n    This is quite long\n");
         let expected = input.replace("This is quite long", "This is quite\n    long");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_tex_comments_between_arguments() {
+    let mut cases = ReflowCases::default();
     for command in [
         r"\newcommand{\foo}",
         r"\renewcommand{\foo}[2]",
@@ -2722,12 +3140,14 @@ fn reflow_keeps_tex_comments_between_arguments() {
             "See[^x].\n\n[^x]: {command}% comment\n    {{\n\n    Software Millions\n\n    }}\n\n    This is quite long\n"
         );
         let expected = input.replace("This is quite long", "This is quite\n    long");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_leaves_prose_after_completed_tex_commands_editable() {
+    let mut cases = ReflowCases::default();
     for command in [
         r"\foo[xx]\%",
         r"\foo[xx]\{",
@@ -2739,34 +3159,40 @@ fn reflow_leaves_prose_after_completed_tex_commands_editable() {
     ] {
         let input = format!("See[^x].\n\n[^x]: {command}\n    {{\n\n    Software Millions\n\n    }}\n");
         let expected = format!("See[^x].\n\n[^x]: {command} {{\n\n    Software\n    Millions\n\n    }}\n");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
     for command in [r"\foo[xx]\\", r"\newcommand{\x}{y}%"] {
         let input = format!("See[^x].\n\n[^x]: {command}\n    {{\n\n    Software Millions\n\n    }}\n");
         let expected = input.replace("Software Millions", "Software\n    Millions");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_consecutive_multiline_tex_arguments() {
+    let mut cases = ReflowCases::default();
     for args in ["{first\n}{", "{first\n} {", "{first\n}{second\n}{", "{first}{"] {
         let command = format!("\\newenvironment{{demo}}{args}\n\n[^1]: Example footnote\n\n}}\n");
         let input = format!("{command}\n[^2]: Example footnote\n");
         let expected = format!("{command}\n[^2]: Example\n    footnote\n");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_stops_at_the_last_balanced_tex_argument() {
+    let mut cases = ReflowCases::default();
     let source = "\\foo{a}{first\n} {unfinished\n\n[^1]: Example footnote\n";
     let expected = source.replace("Example footnote", "Example\n    footnote");
-    verify_narrow_footnote("pandoc", source, &expected);
+    cases.narrow_footnote("pandoc", source, &expected);
+    cases.run();
 }
 
 #[test]
 fn reflow_matches_the_outer_raw_tex_environment() {
+    let mut cases = ReflowCases::default();
     for env in ["verbatim*", "custom", "quote"] {
         let start = format!("\\begin{{{env}}}");
         let end = format!("\\end{{{env}}}");
@@ -2777,22 +3203,26 @@ fn reflow_matches_the_outer_raw_tex_environment() {
         } else {
             format!("{outer}\n[^2]: Example\n    footnote\n\n{start}\n{end}\n")
         };
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_prefers_the_full_starred_environment_match() {
+    let mut cases = ReflowCases::default();
     for inner in [r"\begin{verbatim*}\end{verbatim*}", r"\verb|\end{verbatim*}|"] {
         let outer = format!("\\begin{{verbatim*}}\n{inner}\n\n[^1]: Example footnote\n\n\\end{{verbatim*}}\n");
         let input = format!("{outer}\n[^2]: Example footnote\n");
         let expected = format!("{outer}\n[^2]: Example\n    footnote\n");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_a_whole_code_span_touching_a_literal_line() {
+    let mut cases = ReflowCases::default();
     for lines in [
         "See `one   two   three  four five\n    end` and \\verb+x+.",
         "Try \\verb+x+ and `one\n    two   three  four five end`.",
@@ -2800,12 +3230,14 @@ fn reflow_preserves_a_whole_code_span_touching_a_literal_line() {
     ] {
         let input = format!("ref[^x]\n\n[^x]: {lines}\n\n    This is quite long\n");
         let expected = input.replace("This is quite long", "This is quite\n    long");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_counts_tab_stops_before_a_tilde_definition() {
+    let mut cases = ReflowCases::default();
     for prefix in ["\t", " \t", "   \t", "\t   ", "       ", "\t\t", "\t    ", "        "] {
         let input =
             format!("ref[^x]\n\n[^x]: Software licenses\n\n{prefix}~ A definition.\n\n    This is quite long\n");
@@ -2813,12 +3245,14 @@ fn reflow_counts_tab_stops_before_a_tilde_definition() {
         if matches!(prefix, "\t\t" | "\t    " | "        ") {
             expected = expected.replace("Software licenses", "Software\n    licenses");
         }
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_does_not_expose_an_ordered_marker_in_a_footnote_list() {
+    let mut cases = ReflowCases::default();
     for marker in ["c.", "d.", "f.", "n.", "p."] {
         let input = format!(
             "ref[^x]\n\n[^x]: History.\n\n    - Artwork\n      Dates from {marker} 1900\n\n    This is quite long\n"
@@ -2826,32 +3260,38 @@ fn reflow_does_not_expose_an_ordered_marker_in_a_footnote_list() {
         let expected = input
             .replace("This is quite long", "This is quite\n    long")
             .replace("      Dates from", "    Dates\n    from");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_pandoc_terms_with_tilde_definitions() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         for marker in ["~ Definition.", "~\tDefinition.", "~"] {
             for gap in ["\n", "\n\n"] {
                 let input = format!("Term[^x]\n\n[^x]: Example paragraph{gap}    {marker}\n\n    This is quite long\n");
                 let expected = input.replace("This is quite long", "This is quite\n    long");
-                verify_narrow_footnote(flavor, &input, &expected);
+                cases.narrow_footnote(flavor, &input, &expected);
             }
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_does_not_create_a_term_by_joining_its_lines() {
+    let mut cases = ReflowCases::default();
     let input = "Term[^x]\n\n[^x]: Here\n    too\n\n    ~ Definition.\n\n    This is quite long\n";
     let expected = input.replace("This is quite long", "This is quite\n    long");
-    verify_narrow_footnote("pandoc", input, &expected);
+    cases.narrow_footnote("pandoc", input, &expected);
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_tables_after_standalone_comments_and_references() {
+    let mut cases = ReflowCases::default();
     for block in [
         "<!-- hi -->",
         "<!-- a -->\n    <!-- b -->",
@@ -2870,7 +3310,7 @@ fn reflow_preserves_tables_after_standalone_comments_and_references() {
             "Table[^x]\n\n[^x]: Hello.\n\n    {block}\n    Category Earnings\n    -------- --------\n    Software Millions\n\n    This is quite long\n"
         );
         let expected = input.replace("This is quite long", "This is quite\n    long");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
     for block in ["<!-- hi -->", "[ref]: /url"] {
         let input = format!(
@@ -2879,28 +3319,32 @@ fn reflow_preserves_tables_after_standalone_comments_and_references() {
         let prose = input
             .replace("Category Earnings", "Category\n    Earnings")
             .replace("Software Millions", "Software\n    Millions");
-        verify_narrow_footnote("pandoc", &input, &prose);
+        cases.narrow_footnote("pandoc", &input, &prose);
     }
     let input = "Table[^x]\n\n[^x]: Hello.\n\n    [foo] Other\n    Category Earnings\n    -------- --------\n    Software Millions\n";
     let prose = "Table[^x]\n\n[^x]: Hello.\n\n    [foo] Other Category\n    Earnings\n    -------- --------\n    Software\n    Millions\n";
-    verify_narrow_footnote("pandoc", input, prose);
+    cases.narrow_footnote("pandoc", input, prose);
+    cases.run();
 }
 
 #[test]
 fn reflow_resumes_after_a_simple_table_with_a_closing_rule() {
+    let mut cases = ReflowCases::default();
     for heading in ["***", "[ref]: /url", "Item     Cost"] {
         for closer in ["-------- --------", "-----------------"] {
             let input = format!(
                 "Table[^x]\n\n[^x]: Hello.\n\n    {heading}\n    -------- --------\n    Category Earnings\n    {closer}\n    Software Millions\n"
             );
             let expected = input.replace("Software Millions", "Software\n    Millions");
-            verify_narrow_footnote("pandoc", &input, &expected);
+            cases.narrow_footnote("pandoc", &input, &expected);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_tables_after_consecutive_blocks() {
+    let mut cases = ReflowCases::default();
     for block in [
         "***\n    ***",
         "___\n    ___\n    ___",
@@ -2915,13 +3359,15 @@ fn reflow_preserves_tables_after_consecutive_blocks() {
                 "Table[^x]\n\n[^x]: {prefix}{block}\n    Category Earnings\n    -------- --------\n    Software Millions\n\n    This is quite long\n"
             );
             let expected = input.replace("This is quite long", "This is quite\n    long");
-            verify_narrow_footnote("pandoc", &input, &expected);
+            cases.narrow_footnote("pandoc", &input, &expected);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_examples_inside_hugo_highlight_shortcodes() {
+    let mut cases = ReflowCases::default();
     for (open, close) in [
         ("{{< highlight markdown >}}", "{{< /highlight >}}"),
         ("{{% highlight markdown %}}", "{{% /highlight %}}"),
@@ -2929,49 +3375,57 @@ fn reflow_keeps_examples_inside_hugo_highlight_shortcodes() {
         for gap in ["\n", "\n\n"] {
             let input = format!("{open}{gap}[^1]: Example footnote{gap}{close}\n\n[^2]: Example footnote\n");
             let expected = input.replace("[^2]: Example footnote", "[^2]: Example\n    footnote");
-            verify_narrow_footnote("hugo", &input, &expected);
+            cases.narrow_footnote("hugo", &input, &expected);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_dash_headers_above_a_spaced_table_divider() {
+    let mut cases = ReflowCases::default();
     for header in ["---", "-----------------", "-------- --------"] {
         let input = format!(
             "Text[^x]\n\n[^x]: Hello.\n\n    {header}\n    -------- --------\n    Software Millions\n\n    This is quite long\n"
         );
         let expected = input.replace("This is quite long", "This is quite\n    long");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_counts_semantic_markers_in_list_admonition_text() {
+    let mut cases = ReflowCases::default();
     let input = "- item\n\n    !!! note\n\n        NOTE: This is a very long line in the middle of a list that should normally wrap.\n";
     let expected = "- item\n\n    !!! note\n\n        NOTE: This is a very\n        long line in the\n        middle of a list that\n        should normally wrap.\n";
-    verify_reflow_with(
+    cases.reflow_with(
         "mkdocs",
         &[(input, expected)],
         &["MD013.line-length=30", "MD013.reflow-mode='default'"],
     );
+    cases.run();
 }
 
 #[test]
 fn reflow_distinguishes_verb_commands_from_code_and_longer_names() {
+    let mut cases = ReflowCases::default();
     for word in [r"`\verbose`", r"\verbose", r"`\verb|x|`"] {
         let input = format!("Text[^x]\n\n[^x]: Use {word} to print the details of the current selection.\n");
         let expected =
             format!("Text[^x]\n\n[^x]: Use {word} to print the\n    details of the current\n    selection.\n");
-        verify_reflow_with(
+        cases.reflow_with(
             "pandoc",
             &[(&input, &expected)],
             &["MD013.line-length=36", "MD013.reflow-mode='default'"],
         );
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_writes_the_footnote_marker_once_before_a_heading_or_table() {
+    let mut cases = ReflowCases::default();
     for block in [
         "Heading\n    ===",
         "Heading\n    ---",
@@ -2980,16 +3434,18 @@ fn reflow_writes_the_footnote_marker_once_before_a_heading_or_table() {
     ] {
         let input = format!("Text[^x]\n\n[^x]: {block}\n\n    This is quite long\n");
         let expected = input.replace("This is quite long", "This is quite\n    long");
-        verify_reflow_with(
+        cases.reflow_with(
             "pandoc",
             &[(&input, &expected)],
             &["MD013.line-length=20", "MD013.reflow-mode='default'"],
         );
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_footnote_tables_and_wraps_following_prose() {
+    let mut cases = ReflowCases::default();
     for table in [
         "    A B C\n    - - -\n    a b c",
         "    -------- --------\n    Software Millions\n    -------- --------",
@@ -2997,23 +3453,27 @@ fn reflow_preserves_footnote_tables_and_wraps_following_prose() {
     ] {
         let input = format!("Text[^x]\n\n[^x]: Foo.\n\n{table}\n\n    Short. More.\n");
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_ignores_dashes_in_code_when_checking_footnotes_for_tables() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         let input = "Text[^x]\n\n[^x]: Hello. World.\n\n    ~~~yaml\n    ---\n    title: Example\n    ---\n    ~~~\n\n    One. Two.\n";
         let expected = input
             .replace("Hello. World.", "Hello.\n    World.")
             .replace("One. Two.", "One.\n    Two.");
-        verify_inline_reflow(flavor, &[(input, &expected)]);
+        cases.inline_reflow(flavor, &[(input, &expected)]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_headerless_multiline_table_rows_in_a_footnote() {
+    let mut cases = ReflowCases::default();
     for rows in [
         "-------- --------\n    Software Millions\n\n    Hardware Billions\n\n    Academic Billions\n    -------- --------",
         "----- -----\n    one   alpha\n          beta\n\n    two   gamma\n          delta\n\n    three eps\n          zeta\n    ----- -----",
@@ -3025,34 +3485,40 @@ fn reflow_keeps_headerless_multiline_table_rows_in_a_footnote() {
             .replace("Hello. World.", "Hello.\n    World.")
             .replace("One. Two.", "One.\n    Two.")
             .replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_blank_lines_in_table_headers() {
+    let mut cases = ReflowCases::default();
     for gap in ["\n\n", "\n\n\n"] {
         let input = format!(
             "Text[^x]\n\n[^x]: Hello.\n\n    -----------------\n    Category Earnings{gap}    -------- --------\n    Software Millions\n\n    Hardware Billions\n    -----------------\n\n    Short. More.\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_wraps_prose_between_a_table_and_a_setext_heading() {
+    let mut cases = ReflowCases::default();
     let input = "Text[^x]\n\n[^x]: Hello.\n\n    -----------------\n    Category Earnings\n    -------- --------\n\n    Hardware Billions\n\n    Software Millions\n    -----------------\n";
     let expected = input.replace("Hardware Billions", "Hardware\n    Billions");
-    verify_reflow_with("pandoc", &[(input, &expected)], &["MD013.line-length=20"]);
+    cases.reflow_with("pandoc", &[(input, &expected)], &["MD013.line-length=20"]);
+    cases.run();
 }
 
 #[test]
 fn reflow_measures_footnote_table_rows_from_the_container() {
+    let mut cases = ReflowCases::default();
     for (padding, indent) in [("     ", "    "), ("       ", "    "), ("    ", "\t"), (" \t ", " \t")] {
         let input = format!("See[^a]\n\n[^a]: Header\n{padding}:---\n{indent}First. Second.\n\n    Third. Fourth.\n");
         let expected = input.replace("Third. Fourth.", "Third.\n    Fourth.");
-        verify_inline_reflow("standard", &[(&input, &expected)]);
+        cases.inline_reflow("standard", &[(&input, &expected)]);
     }
     for header in [
         "- Header",
@@ -3061,38 +3527,44 @@ fn reflow_measures_footnote_table_rows_from_the_container() {
     ] {
         let input = format!("See[^a]\n\n[^a]: {header}\n      :---\n    First. Second.\n");
         let expected = input.replace("First. Second.", "First.\n    Second.");
-        verify_inline_reflow("standard", &[(&input, &expected)]);
+        cases.inline_reflow("standard", &[(&input, &expected)]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_visible_whitespace_at_footnote_content_edges() {
+    let mut cases = ReflowCases::default();
     for space in ['\u{a0}', '\u{2003}', '\u{202f}'] {
         for tail in ["===", "===  ", "words"] {
             let input = format!("See[^a]\n\n[^a]: A rather long line\n    {space}{tail}\n");
             let expected = format!("See[^a]\n\n[^a]: A rather long\n    line {space}{tail}\n");
-            verify_narrow_footnote("standard", &input, &expected);
+            cases.narrow_footnote("standard", &input, &expected);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_counts_visible_spaces_without_wrapping_at_them_in_narrow_footnotes() {
+    let mut cases = ReflowCases::default();
     for space in ['\u{a0}', '\u{2003}'] {
         for token in [format!("10{space}000"), format!("word{space}"), space.to_string()] {
             for suffix in ["", "  \n    More text."] {
                 let input = format!("See[^a]\n\n[^a]: A rather long line\n    {token}{suffix}\n");
                 let expected = format!("See[^a]\n\n[^a]: A rather long\n    line {token}{suffix}\n");
-                verify_narrow_footnote("standard", &input, &expected);
+                cases.narrow_footnote("standard", &input, &expected);
             }
         }
         let input = format!("See[^a]\n\n[^a]: 12345678901234\n    {space}\n");
-        verify_narrow_footnote("standard", &input, &input);
+        cases.narrow_footnote("standard", &input, &input);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_retains_mkdocs_footnote_code_after_blank_lines() {
+    let mut cases = ReflowCases::default();
     for gap in ["\n\n", "\n\n\n", "\n   \n  \n", "\n\n\n\n"] {
         let input = format!("Text[^x]\n\n[^x]: Hi.{gap}    One. Two.\n\n    Three. Four.\n\nShort. More.\n");
         let mut expected = input.replace("Short. More.", "Short.\nMore.");
@@ -3101,27 +3573,31 @@ fn reflow_retains_mkdocs_footnote_code_after_blank_lines() {
                 .replace("One. Two.", "One.\n    Two.")
                 .replace("Three. Four.", "Three.\n    Four.");
         }
-        verify_inline_reflow("mkdocs", &[(&input, &expected)]);
+        cases.inline_reflow("mkdocs", &[(&input, &expected)]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_recognizes_mixed_indentation_after_mkdocs_footnotes() {
+    let mut cases = ReflowCases::default();
     for indent in [" \t", "  \t", "   \t", "  \t "] {
         for prior in ["", "    Earlier. Text.\n\n"] {
             let input =
                 format!("Text[^x]\n\n[^x]: Hi.\n\n\n{prior}{indent}One. Two.\n\n    Three. Four.\n\nShort. More.\n");
             let expected = input.replace("Short. More.", "Short.\nMore.");
-            verify_inline_reflow("mkdocs", &[(&input, &expected)]);
+            cases.inline_reflow("mkdocs", &[(&input, &expected)]);
         }
         let input = format!("Text[^x]\n\n[^x]: Hi.\n\n{indent}One. Two.\n");
         let expected = "Text[^x]\n\n[^x]: Hi.\n\n    One.\n    Two.\n";
-        verify_inline_reflow("mkdocs", &[(&input, expected)]);
+        cases.inline_reflow("mkdocs", &[(&input, expected)]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_retains_mkdocs_footnote_code_span_newlines() {
+    let mut cases = ReflowCases::default();
     for start in [
         "Hello.\n  ",
         "Hi.\n\n    ",
@@ -3130,12 +3606,14 @@ fn reflow_retains_mkdocs_footnote_code_span_newlines() {
     ] {
         let input = format!("Text[^x]\n\n[^x]: {start}See `alpha\n    beta` here. Other.\n\nShort. More.\n");
         let expected = input.replace("Short. More.", "Short.\nMore.");
-        verify_inline_reflow("mkdocs", &[(&input, &expected)]);
+        cases.inline_reflow("mkdocs", &[(&input, &expected)]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_multiline_html_attributes() {
+    let mut cases = ReflowCases::default();
     for (before, after) in [
         (
             "See <!-- note --> <a\n    href=\"some file.html\">link</a>",
@@ -3156,12 +3634,14 @@ fn reflow_preserves_multiline_html_attributes() {
     ] {
         let input = format!("Text[^x]\n\n[^x]: {before}\n\n    Short. More.\n");
         let expected = format!("Text[^x]\n\n[^x]: {after}\n\n    Short.\n    More.\n");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_html_attribute_values_intact() {
+    let mut cases = ReflowCases::default();
     for opener in [
         "<!-- x\n    --> <a\n    href=\"some file.html\"",
         "<pre>foo</pre> <a\n    href=\"some file.html\"",
@@ -3170,36 +3650,42 @@ fn reflow_keeps_html_attribute_values_intact() {
     ] {
         let input = format!("Text[^x]\n\n[^x]: See {opener}>link</a>\n\n    Short. More.\n");
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_recognizes_raw_html_after_comments() {
+    let mut cases = ReflowCases::default();
     for comment in ["<!-- note\n    -->", "<!--note-->", "<?note?>"] {
         let input = format!(
             "Text[^x]\n\n[^x]: Hello.\n\n    <div>{comment}<pre>\n\n    An example phrase\n\n    </pre></div>\n\n    Short. More.\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_protects_raw_html_inside_footnotes() {
+    let mut cases = ReflowCases::default();
     for flavor in ["standard", "pandoc", "mkdocs"] {
         for tag in ["pre", "textarea", "script", "style"] {
             let input = format!(
                 "Text[^x]\n\n[^x]: Hello.\n\n    <div><{tag}>\n\n    Software Millions\n\n    </{tag}></div>\n\n    Short. More.\n"
             );
             let expected = input.replace("Short. More.", "Short.\n    More.");
-            verify_reflow_with(flavor, &[(&input, &expected)], &["MD013.line-length=20"]);
+            cases.reflow_with(flavor, &[(&input, &expected)], &["MD013.line-length=20"]);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_multiline_table_cells_with_either_closing_rule() {
+    let mut cases = ReflowCases::default();
     for opener in [
         "-----------------\n    Category Earnings\n    -------- --------",
         "-------- --------\n    Category Earnings\n    -------- --------",
@@ -3218,80 +3704,94 @@ fn reflow_preserves_multiline_table_cells_with_either_closing_rule() {
             let expected = input
                 .replace("Short. More.", "Short.\n    More.")
                 .replace("Final. More.", "Final.\n    More.");
-            verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+            cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_empty_cells_in_multiline_footnote_tables() {
+    let mut cases = ReflowCases::default();
     for row in ["         Millions", "Software Millions\n\n             Billions"] {
         let input = format!(
             "Text[^x]\n\n[^x]: Note.\n\n    -----------------\n    Category Earnings\n    -------- --------\n    {row}\n\n    Hardware Billions\n\n    Gameplay Hundreds\n    -----------------\n\n    Short. More.\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_single_column_table_alignment_in_footnotes() {
+    let mut cases = ReflowCases::default();
     for rule in ["----------------", "-----------------"] {
         for header in [String::new(), format!("Title\n    {rule}\n    ")] {
             let input = format!(
                 "Text[^x]\n\n[^x]: Hello.\n\n    {rule}\n    {header}Software Millions\n\n    Hardware Billions\n\n    Customer Relations\n    {rule}\n    Short. More.\n"
             );
             let expected = input.replace("Short. More.", "Short.\n    More.");
-            verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+            cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_resumes_after_a_one_row_footnote_table() {
+    let mut cases = ReflowCases::default();
     for rule in ["-----------------", "-------- --------"] {
         let input =
             format!("Text[^x]\n\n[^x]: Hello.\n\n    {rule}\n    Software Millions\n    {rule}\n    Short. More.\n");
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_recognizes_tex_delimiters_after_text_and_with_spaces() {
+    let mut cases = ReflowCases::default();
     for prefix in ["", "word ", "{", "a"] {
         for (begin, end) in [(" ", ""), ("", " "), ("\t", ""), ("", "\n    "), ("", "")] {
             let input = format!(
                 "Text[^x]\n\n[^x]: {prefix}\\begin{begin}{{verbatim}}\n\n    The price is high.\n\n    \\end{end}{{verbatim}}\n\n    Short. More.\n"
             );
             let expected = input.replace("Short. More.", "Short.\n    More.");
-            verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+            cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_ignores_escaped_and_quoted_tex_examples() {
+    let mut cases = ReflowCases::default();
     for opener in [r"\\begin{quote}", r"`\begin{quote}`", "\\begin\n    {quote}"] {
         let input = format!("Text[^x]\n\n[^x]: {opener}\n\n    Short. More.\n\n    \\end{{quote}}\n");
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_matched_tex_after_an_unclosed_example() {
+    let mut cases = ReflowCases::default();
     for env in ["verbatim", "lstlisting", "quote"] {
         let input = format!(
             "Text[^x]\n\n[^x]: \\begin{{{env}}}\n\n    \\begin{{quote}}\n\n    The price is high.\n\n    \\end{{quote}}\n\n    Short. More.\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_examples_and_untagged_html_inside_a_footnote() {
+    let mut cases = ReflowCases::default();
     for (open, close) in [
         ("<pre>\n    <!-- </pre> -->", "</pre>"),
         ("<script>\n    <!--", "</script>"),
@@ -3306,12 +3806,14 @@ fn reflow_keeps_examples_and_untagged_html_inside_a_footnote() {
             "Text[^x]\n\n[^x]: Hello.\n\n    <div>{open}\n\n    This is quite long\n\n    {close}</div>\n\n    Short. More.\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_marker_examples_in_multiline_literals() {
+    let mut cases = ReflowCases::default();
     for (open, close) in [
         ("<div><!--", "--></div>"),
         (r"\begin{verbatim}", r"\end{verbatim}"),
@@ -3321,12 +3823,14 @@ fn reflow_keeps_marker_examples_in_multiline_literals() {
             "Text[^x]\n\n[^x]: Hello.\n\n    {open}\n\n    [^z]: Something\n\n    This is quite long\n\n    {close}\n\n    Short. More.\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_adjacent_footnote_definitions_independent() {
+    let mut cases = ReflowCases::default();
     for separator in [
         "\n",
         "\n\n",
@@ -3335,12 +3839,14 @@ fn reflow_keeps_adjacent_footnote_definitions_independent() {
     ] {
         let input = format!("Text[^x] Text[^z]\n\n[^x]: Hello.{separator}[^z]: One. Two.\n");
         let expected = input.replace("One. Two.", "One.\n    Two.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_escaped_and_commented_tex_delimiters() {
+    let mut cases = ReflowCases::default();
     for (opener, example, closer) in [
         (r"\begin{verbatim}", r"\\end{verbatim}", r"\end{verbatim}"),
         (r"\begin{quote}", r"% \end{quote}", r"\end{quote}"),
@@ -3351,12 +3857,14 @@ fn reflow_keeps_escaped_and_commented_tex_delimiters() {
             "Text[^x]\n\n[^x]: Hello.\n\n    {opener}\n    {example}\n\n    This is quite long\n\n    {closer}\n\n    Short. More.\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_multiline_tex_arguments_after_prose() {
+    let mut cases = ReflowCases::default();
     for (command, end) in [
         (r"\foo{", "}"),
         (r"\foo[", "]"),
@@ -3379,12 +3887,14 @@ fn reflow_keeps_multiline_tex_arguments_after_prose() {
         let input =
             format!("Text[^x]\n\n[^x]: Try {command}\n\n    This is quite long\n\n    {end}\n\n    Short. More.\n");
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_wraps_ordinary_prose_near_literal_examples() {
+    let mut cases = ReflowCases::default();
     for (open, close) in [
         ("<span>", "</span>"),
         ("<div>", "</div>"),
@@ -3402,12 +3912,14 @@ fn reflow_wraps_ordinary_prose_near_literal_examples() {
     ] {
         let input = format!("Text[^x]\n\n[^x]: Hello.\n\n    {open}\n\n    Short. More.\n\n    {close}\n");
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_ignores_environment_examples_in_literal_tex() {
+    let mut cases = ReflowCases::default();
     for env in [
         "verbatim",
         "lstlisting",
@@ -3423,13 +3935,15 @@ fn reflow_ignores_environment_examples_in_literal_tex() {
                 "Text[^x]\n\n[^x]: \\begin{{{env}}}\n\n    {inner}\n\n    The price is high.\n\n    \\end{{{env}}}\n\n    Short. More.\n"
             );
             let expected = input.replace("Short. More.", "Short.\n    More.");
-            verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+            cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_context_environments_in_footnotes() {
+    let mut cases = ReflowCases::default();
     for (open, close) in [
         (r"\starttyping", r"\stoptyping"),
         (r"\startexample", r"\stopexample"),
@@ -3443,32 +3957,38 @@ fn reflow_keeps_context_environments_in_footnotes() {
             "Text[^x]\n\n[^x]: Hello.\n\n    {open}\n\n    The price is high.\n\n    {close}\n\n    Short. More.\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_tex_with_an_inline_closing_delimiter() {
+    let mut cases = ReflowCases::default();
     for env in ["quote", "verbatim"] {
         let input = format!(
             "Text[^x]\n\n[^x]: \\begin{{{env}}}\n\n    The price is high.\n\n    text\\end{{{env}}}\n\n    Short. More.\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_blank_lines_before_uncollected_footnote_blocks() {
+    let mut cases = ReflowCases::default();
     for block in ["# Heading", "[^s]: Hi."] {
         let input = format!("Text[^x]\n\n[^x]: Hello. More.\n\n    {block}\n\n    Short. More.\n");
         let expected = input.replace(". More.", ".\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_footnote_call_arguments() {
+    let mut cases = ReflowCases::default();
     for flavor in ["standard", "mkdocs", "pandoc"] {
         for tag in [
             "call(user) render()",
@@ -3483,13 +4003,15 @@ fn reflow_preserves_footnote_call_arguments() {
             if tag == "callout(user)" {
                 expected = expected.replace("One. Two.", "One.\n    Two.");
             }
-            verify_inline_reflow(flavor, &[(&input, &expected)]);
+            cases.inline_reflow(flavor, &[(&input, &expected)]);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_footnote_template_values() {
+    let mut cases = ReflowCases::default();
     for (flavor, open, close) in [
         ("mkdocs", r#"{{ "BEGIN"#, r#"END" | tojson }}"#),
         ("mkdocs", r#"{% set msg = "BEGIN"#, r#"END" %}"#),
@@ -3506,34 +4028,40 @@ fn reflow_preserves_footnote_template_values() {
             "Text[^x]\n\n[^x]: Hello.\n\n    {open}\n\n    Software Millions\n\n    {close}\n\n    Short. More.\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with(flavor, &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with(flavor, &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_table_indentation_after_an_html_tag() {
+    let mut cases = ReflowCases::default();
     for indent in ["\t", "  \t", "    "] {
         let input = format!(
             "Text[^x]\n\n[^x]: Hello.\n\n{indent}<hr />\n{indent}-------- --------\n{indent}Software Millions\n\n{indent}Hardware Billions\n{indent}-------- --------\n\n    Short. More.\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_simple_tables_after_a_thematic_break_or_heading() {
+    let mut cases = ReflowCases::default();
     for block in ["***", "* * *", "___", "_ _ _", "# Heading", "## Heading"] {
         let input = format!(
             "Text[^x]\n\n[^x]: Hello.\n\n    {block}\n    Product  Revenue\n    -------- --------\n    Software Millions\n\n    Short. More.\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_pandoc_tables_after_empty_containers() {
+    let mut cases = ReflowCases::default();
     for marker in [
         "-", "- -", "- +", "*", "+", "1.", "(1)", "iv.", "mix.", "a)", "#.", "(@tag)", "@tag.", ">>", "> -", "- + *",
     ] {
@@ -3541,27 +4069,31 @@ fn reflow_keeps_pandoc_tables_after_empty_containers() {
             "Text[^x]\n\n[^x]: Hello.\n\n    {marker}\n    Category Earnings\n    -------- --------\n    Software Millions\n\n    Short. More.\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_does_not_consume_a_pandoc_table_header_as_a_marker() {
+    let mut cases = ReflowCases::default();
     for marker in ["1.", "i.", "(#)", ">>"] {
         let input = format!("Text[^x]\n\n[^x]: Hello.\n\n    {marker}\n    -------- --------\n    Software Millions\n");
-        verify_narrow_footnote("pandoc", &input, &input);
+        cases.narrow_footnote("pandoc", &input, &input);
     }
     for prefix in ["qq.", "im.", "iX.", "**", "- Hello", "> hello", "- [ ]"] {
         let input = format!(
             "Text[^x]\n\n[^x]: Hello.\n\n    {prefix}\n    Name Cost\n    -------- --------\n    Software Millions\n"
         );
         let expected = input.replace("Software Millions", "Software\n    Millions");
-        verify_narrow_footnote("pandoc", &input, &expected);
+        cases.narrow_footnote("pandoc", &input, &expected);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_a_multiline_table_after_a_block() {
+    let mut cases = ReflowCases::default();
     for block in [
         "Heading\n    ===",
         "Heading\n    ---",
@@ -3578,42 +4110,48 @@ fn reflow_preserves_a_multiline_table_after_a_block() {
             "Text[^x]\n\n[^x]: Hello.\n\n    {block}\n    -------- --------\n    Software Millions\n\n    Hardware Billions\n    -------- --------\n\n    Short. More.\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_distinguishes_a_table_after_a_heading_from_setext_text() {
+    let mut cases = ReflowCases::default();
     let input =
         "Text[^x]\n\n[^x]: Hello.\n\n    # Heading\n    ---\n    Software Millions\n\n    Hardware Billions\n    ---\n";
     let prose = input.replace("Software Millions", "Software\n    Millions");
     let table = input.replace("# Heading", "Heading\n    ===");
-    verify_reflow_with(
+    cases.reflow_with(
         "pandoc",
         &[(input, &prose), (&table, &table)],
         &["MD013.line-length=20", "MD013.reflow-mode='default'"],
     );
+    cases.run();
 }
 
 #[test]
 fn reflow_wraps_after_a_footnote_heading_without_a_blank_line() {
+    let mut cases = ReflowCases::default();
     let input = "Text[^x]\n\n[^x]: Hello.\n\n    Heading\n    ---\n    Here is a longer paragraph that should wrap correctly.\n";
     let expected = input
         .replace("paragraph that should wrap", "paragraph that should\n    wrap")
         .replace("longer paragraph", "longer\n    paragraph");
-    verify_reflow_with(
+    cases.reflow_with(
         "pandoc",
         &[(input, &expected)],
         &["MD013.line-length=30", "MD013.reflow-mode='default'"],
     );
+    cases.run();
 }
 
 #[test]
 fn reflow_uses_the_full_continuation_after_a_long_footnote_label() {
+    let mut cases = ReflowCases::default();
     let input = "Text[^longer-label]\n\n[^longer-label]: The rest of the text.  It fits on two lines.\n";
     let expected =
         "Text[^longer-label]\n\n[^longer-label]: The\n    rest of the\n    text.  It fits\n    on two lines.\n";
-    verify_reflow_with(
+    cases.reflow_with(
         "standard",
         &[(input, expected)],
         &[
@@ -3622,46 +4160,56 @@ fn reflow_uses_the_full_continuation_after_a_long_footnote_label() {
             "MD013.reflow-sentence-double-space=true",
         ],
     );
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_a_tex_document_through_the_end_of_the_note() {
+    let mut cases = ReflowCases::default();
     let input = "Text[^x]\n\n[^x]: Hello.\n\n    \\begin{document}\n\n    Software Millions\n\n    \\end{document}\n\n    Short. More.\n\nNext. Note.\n";
     let expected = input.replace("Next. Note.", "Next.\nNote.");
-    verify_reflow_with("pandoc", &[(input, &expected)], &["MD013.line-length=20"]);
+    cases.reflow_with("pandoc", &[(input, &expected)], &["MD013.line-length=20"]);
+    cases.run();
 }
 
 #[test]
 fn reflow_recovers_an_outer_match_before_an_independent_tex_block() {
+    let mut cases = ReflowCases::default();
     for opener in [r"\begin{x}", r"\begin{x}\verb|\end{x}|", r"\begin{x} % \end{x}"] {
         let input = format!(
             "Text[^x]\n\n[^x]: Hello.\n\n    \\begin{{outer}}\n    {opener}\n\n    keep these spaces\n\n    \\end{{outer}}\n\n    Short. More.\n\n    \\begin{{x}}\n    \\end{{x}}\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_independent_blocks_after_an_unmatched_tex_example() {
+    let mut cases = ReflowCases::default();
     let input = "Text[^x]\n\n[^x]: Hello.\n\n    \\begin{outer}\n    \\begin{verbatim}\n\n    keep these spaces\n\n    \\end{outer}\n\n    Short. More.\n\n    \\begin{foo}\n\n    other text to keep\n\n    \\end{foo}\n\n    \\begin{verbatim}\n    \\end{verbatim}\n";
     let expected = input.replace("Short. More.", "Short.\n    More.");
-    verify_reflow_with("pandoc", &[(input, &expected)], &["MD013.line-length=20"]);
+    cases.reflow_with("pandoc", &[(input, &expected)], &["MD013.line-length=20"]);
+    cases.run();
 }
 
 #[test]
 fn reflow_ignores_outer_closers_in_nested_tex() {
+    let mut cases = ReflowCases::default();
     for env in ["verbatim", "SaveVerbatim", "custom"] {
         let input = format!(
             "Text[^x]\n\n[^x]: Hello.\n\n    \\begin{{quote}}\n    \\begin{{{env}}}\n    \\end{{quote}}\n\n    keep these spaces\n\n    \\end{{{env}}}\n    \\end{{quote}}\n\n    Short. More.\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_prose_after_a_literal_tex_closer() {
+    let mut cases = ReflowCases::default();
     for (env, args) in [
         ("verbatim", ""),
         ("BVerbatim", ""),
@@ -3672,12 +4220,14 @@ fn reflow_keeps_prose_after_a_literal_tex_closer() {
             "Text[^x]\n\n[^x]: Hello.\n\n    \\begin{{{env}}}{args}\n    \\verb|\\end{{{env}}}|\n\n    Short. More.\n\n    \\end{{{env}}}\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_ignores_quoted_closers_in_tex() {
+    let mut cases = ReflowCases::default();
     for env in [
         "SaveVerbatim",
         "listing",
@@ -3691,12 +4241,14 @@ fn reflow_ignores_quoted_closers_in_tex() {
             "Text[^x]\n\n[^x]: Hello.\n\n    \\begin{{{env}}}\n    \\verb|\\end{{{env}}}|\n\n    keep these spaces\n\n    \\end{{{env}}}\n\n    Short. More.\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_raw_tex_next_to_html_and_unmatched_examples() {
+    let mut cases = ReflowCases::default();
     for (open, close) in [
         ("<div>\n    \\begin{verbatim}", "\\end{verbatim}\n    </div>"),
         (
@@ -3710,32 +4262,37 @@ fn reflow_keeps_raw_tex_next_to_html_and_unmatched_examples() {
             "Text[^x]\n\n[^x]: Hello.\n\n    {open}\n\n    Software Millions\n\n    {close}\n\n    Short. More.\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_protects_raw_tex_around_apparent_markdown_blocks() {
+    let mut cases = ReflowCases::default();
     for inner in ["    x", "<div>foo</div>", "~~~\n    code\n    ~~~"] {
         let input = format!(
             "Text[^x]\n\n[^x]: Note.\n\n    \\begin{{verbatim}}\n\n    {inner}\n\n    Software Millions\n\n    \\end{{verbatim}}\n\n    Short. More.\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_protects_raw_tex_inside_footnotes() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         for env in ["verbatim", "lstlisting", "quote"] {
             let input = format!(
                 "Text[^x]\n\n[^x]: Hello.\n\n    \\begin{{{env}}}\n\n    Software Millions\n\n    \\end{{{env}}}\n\n    Short. More.\n"
             );
             let expected = input.replace("Short. More.", "Short.\n    More.");
-            verify_reflow_with(flavor, &[(&input, &expected)], &["MD013.line-length=20"]);
+            cases.reflow_with(flavor, &[(&input, &expected)], &["MD013.line-length=20"]);
         }
     }
+    cases.run();
 }
 
 #[test]
@@ -3761,24 +4318,29 @@ fn reflow_wraps_abbreviations_with_double_spacing_in_a_narrow_footnote() {
 
 #[test]
 fn reflow_preserves_a_table_after_two_blank_lines_in_a_footnote() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         let input =
             "Hi[^1].\n\n[^1]: Hello.\n\n\n    Category Earnings\n    -------- --------\n    Software Millions\n";
-        verify_reflow_with(flavor, &[(input, input)], &["MD013.line-length=20"]);
+        cases.reflow_with(flavor, &[(input, input)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_protects_definitions_after_a_fence_on_the_footnote_marker() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         let input = "Text[^x]\n\n[^x]: ~~~\n    code\n    ~~~\n    The cost is here ~ 50\n\n    Short. More.\n";
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with(flavor, &[(input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with(flavor, &[(input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_braced_tex_commands_and_wraps_sibling_prose() {
+    let mut cases = ReflowCases::default();
     for opener in [
         r"\newcommand{\foo}{",
         r"\providecommand{\bar}[1]{",
@@ -3798,59 +4360,69 @@ fn reflow_preserves_braced_tex_commands_and_wraps_sibling_prose() {
             "Text[^x]\n\n[^x]: Hello.\n\n    {opener}\n\n    The price is high.\n\n    }}\n\n    Short. More.\n"
         );
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_does_not_extend_a_footnote_reference_into_a_later_label() {
+    let mut cases = ReflowCases::default();
     let input = "[^1] explains [the rule]: wrap long lines at forty columns when possible.\nMore words follow here on the next line.\n\n[^1]: Note.\n";
     let expected = input.replace("long lines", "long\nlines");
     for flavor in ["pandoc", "quarto"] {
-        verify_reflow_with(
+        cases.reflow_with(
             flavor,
             &[(input, &expected)],
             &["MD013.line-length=40", "MD013.reflow-mode='default'"],
         );
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_skips_pandoc_reference_labels_with_spaces() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         for label in ["my note", "my\tnote", "a [b] c", "a[b]c", "a ` b", "a `]` b", r"a\] b"] {
             let input = format!("Text[^{label}]\n\n[^{label}]: Example second part.\n\nShort. More.\n");
             let expected = input.replace("Short. More.", "Short.\nMore.");
-            verify_reflow_with(flavor, &[(&input, &expected)], &["MD013.line-length=20"]);
+            cases.reflow_with(flavor, &[(&input, &expected)], &["MD013.line-length=20"]);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_wraps_ambiguous_gaps_when_a_hard_break_segment_needs_wrapping() {
+    let mut cases = ReflowCases::default();
     for start in ["Today  we met Dr. Jones.", "Today we met Dr.  Jones."] {
         let input = format!("[^1]: {start} We talked about the coming year.  \n    Next.\n");
         let expected = "[^1]: Today we met Dr.\n    Jones.\n    We talked about the\n    coming year.  \n    Next.\n";
-        verify_reflow_with(
+        cases.reflow_with(
             "standard",
             &[(&input, expected)],
             &["MD013.line-length=24", "MD013.reflow-sentence-double-space=true"],
         );
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_tex_after_a_percentage_in_prose() {
+    let mut cases = ReflowCases::default();
     for command in [r"\parbox{3cm}{", r"\foo[abc]{"] {
         let input =
             format!("Text[^x]\n\n[^x]: 50% {command}\n\n    This is quite long\n\n    }}\n\n    Short. More.\n");
         let expected = input.replace("Short. More.", "Short.\n    More.");
-        verify_reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with("pandoc", &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_distinguishes_a_thematic_break_from_a_table_divider() {
+    let mut cases = ReflowCases::default();
     let prose = "This is quite a long paragraph that should wrap in this note.";
     let rule = format!("Text[^x]\n\n[^x]: Hello.\n\n    - - -\n    {prose}\n");
     let wrapped = rule.replace(
@@ -3859,46 +4431,55 @@ fn reflow_distinguishes_a_thematic_break_from_a_table_divider() {
     );
     let headed = rule.replace("    - - -", "    Heading\n    - - -");
     let closed = format!("{rule}\n    Postscript\n    ---\n");
-    verify_reflow_with(
+    cases.reflow_with(
         "pandoc",
         &[(&rule, &wrapped), (&headed, &headed), (&closed, &closed)],
         &["MD013.line-length=30"],
     );
+    cases.run();
 }
 
 #[test]
 fn reflow_wraps_after_a_double_sentence_gap_before_a_hard_break() {
+    let mut cases = ReflowCases::default();
     let input = "[^x]: We are here.  iOS works well with our existing setup.  \n    Next.\n";
     let expected = "[^x]: We are here.  iOS\n    works well with our\n    existing setup.  \n    Next.\n";
-    verify_reflow_with(
+    cases.reflow_with(
         "standard",
         &[(input, expected)],
         &["MD013.line-length=24", "MD013.reflow-sentence-double-space=true"],
     );
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_double_space_before_a_footnote_break_stable() {
+    let mut cases = ReflowCases::default();
     let input = "[^x]: Hello!\n    See Dr.  Miller  \n    Next.\n";
-    verify_reflow_with(
+    cases.reflow_with(
         "standard",
         &[(input, input)],
         &["MD013.line-length=20", "MD013.reflow-sentence-double-space=true"],
     );
+    cases.run();
 }
 
 #[test]
 fn reflow_preserves_raw_tex_before_a_footnote_break() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         let input = "Text[^x]\n\n[^x]: Try \\verb+x y+  \n    More text.\n";
-        verify_reflow_with(flavor, &[(input, input)], &["MD013.line-length=20"]);
+        cases.reflow_with(flavor, &[(input, input)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_literal_braces_with_the_preceding_text() {
+    let mut cases = ReflowCases::default();
     let input = "Text[^x]\n\n[^x]: The cost is {#foobar}  \n    More text.\n";
-    verify_reflow_with("mkdocs", &[(input, input)], &["MD013.line-length=20"]);
+    cases.reflow_with("mkdocs", &[(input, input)], &["MD013.line-length=20"]);
+    cases.run();
 }
 
 #[test]
@@ -3921,23 +4502,27 @@ fn reflow_keeps_literal_attributes_at_footnote_breaks() {
 
 #[test]
 fn reflow_keeps_setext_heading_text_in_narrow_footnotes() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto", "mkdocs"] {
         let start = "Text[^x]\n\n[^x]: Note.\n\n    Hello world friend\n    ===\n\n";
         let input = format!("{start}    Short. More.\n");
         let expected = format!("{start}    Short.\n    More.\n");
-        verify_reflow_with(flavor, &[(&input, &expected)], &["MD013.line-length=20"]);
+        cases.reflow_with(flavor, &[(&input, &expected)], &["MD013.line-length=20"]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_keeps_dotted_pandoc_abbreviations_before_hard_breaks() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         for word in ["e.g.", "i.e.", "M.D.", "M.A.", "n.b.", "q.v.", "s.v.", "Ph.D.", "s.vv."] {
             let input = format!("Text[^x]\n\n[^x]: Take {word} apples  \n    Read more.\n");
             let expected = input.replace("Take ", "Take\n    ");
-            verify_reflow_with(flavor, &[(&input, &expected)], &["MD013.line-length=20"]);
+            cases.reflow_with(flavor, &[(&input, &expected)], &["MD013.line-length=20"]);
         }
     }
+    cases.run();
 }
 
 #[test]
@@ -4010,6 +4595,7 @@ fn reflow_keeps_pandoc_abbreviation_space_in_default_mode() {
 
 #[test]
 fn semantic_reflow_keeps_internal_tabs_in_markup() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto", "mkdocs"] {
         for prefix in ["", "- ", "> ", "Text[^x]\n\n[^x]: "] {
             for literal in [
@@ -4020,21 +4606,24 @@ fn semantic_reflow_keeps_internal_tabs_in_markup() {
                 "<span title=\"a\tb\">hi</span>",
             ] {
                 let input = format!("{prefix}Some words for testing and One {literal} then more words follow.\n");
-                verify_reflow_with(flavor, &[(&input, &input)], &["MD013.line-length=20"]);
+                cases.reflow_with(flavor, &[(&input, &input)], &["MD013.line-length=20"]);
             }
         }
-        verify_inline_reflow(flavor, &[("One.\tTwo.\n", "One.\nTwo.\n")]);
+        cases.inline_reflow(flavor, &[("One.\tTwo.\n", "One.\nTwo.\n")]);
     }
+    cases.run();
 }
 
 #[test]
 fn semantic_reflow_keeps_inline_tabs_in_lazy_footnotes() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         for literal in ["[x](<a\tb>)", "`a\tb`"] {
             let input = format!("Text[^x]\n\n[^x]: Hello.\n  Before.\nRun {literal} now.\n");
-            verify_inline_reflow(flavor, &[(&input, &input)]);
+            cases.inline_reflow(flavor, &[(&input, &input)]);
         }
     }
+    cases.run();
 }
 
 #[test]
@@ -4103,13 +4692,14 @@ fn reflow_does_not_offer_an_indent_change_for_a_protected_list_warning() {
 
 #[test]
 fn semantic_reflow_preserves_footnote_abbreviation_gaps() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         let soft = "Text[^x]\n\n[^x]: Hello.\n  I spoke to Dr.\n  Smith today.\n";
         let markup = "Text[^x]\n\n[^x]: Hello.\n  I *spoke* to Dr. Smith today.\n";
         let trailing = "Text[^x]\n\n[^x]: Hello.\n  I spoke to Dr. \n  Smith today.\n";
         let marker = "Text[^x]\n\n[^x]: See Dr.\n  Smith today.\n";
         let repeated = "Text[^x]\r\n\r\n[^x]: See Dr.\r\n  I spoke to Dr. Smith today.\r\n";
-        verify_reflow_with(
+        cases.reflow_with(
             flavor,
             &[
                 (marker, marker),
@@ -4129,24 +4719,28 @@ fn semantic_reflow_preserves_footnote_abbreviation_gaps() {
         );
         for prefix in ["", "- ", "> ", "Text[^x]\n\n[^x]: "] {
             let input = format!("{prefix}I *spoke* to Dr. Smith today.\n");
-            verify_reflow_with(flavor, &[(&input, &input)], &["MD013.line-length=19"]);
+            cases.reflow_with(flavor, &[(&input, &input)], &["MD013.line-length=19"]);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn semantic_reflow_skips_indented_code_after_a_fence_in_a_footnote() {
+    let mut cases = ReflowCases::default();
     let prefix = "Text[^x]\n\n[^x]: ~~~\n    text\n    ~~~\n\n";
     let ticks = format!("{prefix}        echo `\n    `code` follows.\n");
     let plain = format!("{prefix}        echo foo\n    Three. Four.\n");
     let expected = plain.replace("Three. Four.", "Three.\n    Four.");
     for flavor in ["pandoc", "quarto", "mkdocs"] {
-        verify_inline_reflow(flavor, &[(&ticks, &ticks), (&plain, &expected)]);
+        cases.inline_reflow(flavor, &[(&ticks, &ticks), (&plain, &expected)]);
     }
+    cases.run();
 }
 
 #[test]
 fn reflow_retains_the_item_column_when_a_tab_keeps_a_paragraph_in_place() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
         for mode in ["default", "normalize"] {
             let protected = "One\t\n    next.";
@@ -4154,7 +4748,7 @@ fn reflow_retains_the_item_column_when_a_tab_keeps_a_paragraph_in_place() {
             let wrapped = "This is another\n    paragraph that\n    needs wrapping.";
             let first = format!("-   {protected}\n\n    {prose}\n");
             let second = format!("-   {prose}\n\n    {protected}\n");
-            verify_reflow_with(
+            cases.reflow_with(
                 flavor,
                 &[
                     (&first, &first.replace(prose, wrapped)),
@@ -4164,19 +4758,23 @@ fn reflow_retains_the_item_column_when_a_tab_keeps_a_paragraph_in_place() {
             );
         }
     }
+    cases.run();
 }
 
 #[test]
 fn semantic_reflow_leaves_literal_indentation_in_lazy_footnote_code_spans() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto", "mkdocs"] {
         let lazy = "Text[^x]\n\n[^x]: Hello.\n  Run `a\n  b` now.\n";
         let fenced = "Text[^x]\n\n[^x]: ~~~\n    code\n    ~~~\n\n    Run `a\n      b` now.\n";
-        verify_inline_reflow(flavor, &[(lazy, lazy), (fenced, fenced)]);
+        cases.inline_reflow(flavor, &[(lazy, lazy), (fenced, fenced)]);
     }
+    cases.run();
 }
 
 #[test]
 fn semantic_reflow_keeps_nonbreaking_spaces_in_dedented_footnote_lines() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto", "mkdocs"] {
         for prefix in [
             "Text[^x]\n\n[^x]: Hello.\n  ",
@@ -4184,18 +4782,21 @@ fn semantic_reflow_keeps_nonbreaking_spaces_in_dedented_footnote_lines() {
         ] {
             let input = format!("{prefix}First\n\u{a0}second.\n");
             let expected = format!("{prefix}First \u{a0}second.\n");
-            verify_inline_reflow(flavor, &[(&input, &expected)]);
+            cases.inline_reflow(flavor, &[(&input, &expected)]);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn semantic_reflow_separates_tabbed_list_definitions_from_prose() {
+    let mut cases = ReflowCases::default();
     let source = "- Intro.\n\n  [x]: /a\t\n  Third. Fourth.\n\n[x]\n";
     let expected = source.replace("Third. Fourth.", "Third.\n  Fourth.");
     for flavor in ["pandoc", "quarto"] {
-        verify_inline_reflow(flavor, &[(source, &expected)]);
+        cases.inline_reflow(flavor, &[(source, &expected)]);
     }
+    cases.run();
 }
 
 #[test]
@@ -4241,6 +4842,7 @@ fn all_reflow_modes_keep_tab_breaks_and_format_independent_prose() {
 
 #[test]
 fn semantic_reflow_preserves_only_the_paragraph_with_a_tab_break() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto", "mkdocs"] {
         for prefix in ["- ", "Text[^a]\n\n[^a]: "] {
             for body in [
@@ -4250,7 +4852,7 @@ fn semantic_reflow_preserves_only_the_paragraph_with_a_tab_break() {
             ] {
                 let input = format!("{prefix}{body}");
                 let expected = input.replace("One. Two. Three.", "One.\n    Two.\n    Three.");
-                verify_inline_reflow(
+                cases.inline_reflow(
                     flavor,
                     &[
                         (&input, &expected),
@@ -4260,10 +4862,12 @@ fn semantic_reflow_preserves_only_the_paragraph_with_a_tab_break() {
             }
         }
     }
+    cases.run();
 }
 
 #[test]
 fn semantic_reflow_keeps_a_separate_footnote_marker_around_tabbed_paragraphs() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto", "mkdocs"] {
         for body in [
             "One. Two.\n\n    First\t\n    second.",
@@ -4272,14 +4876,16 @@ fn semantic_reflow_keeps_a_separate_footnote_marker_around_tabbed_paragraphs() {
             for eol in ["\n", "\r\n"] {
                 let input = format!("Text[^a]\n\n[^a]:\n\n    {body}\n");
                 let expected = input.replace("One. Two.", "One.\n    Two.");
-                verify_inline_reflow(flavor, &[(&input.replace('\n', eol), &expected.replace('\n', eol))]);
+                cases.inline_reflow(flavor, &[(&input.replace('\n', eol), &expected.replace('\n', eol))]);
             }
         }
     }
+    cases.run();
 }
 
 #[test]
 fn semantic_reflow_distinguishes_verbatim_tabs_from_prose_in_containers() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto", "mkdocs"] {
         for marker in ["- Intro.", "Text[^x]\n\n[^x]: Intro."] {
             for fence in ["~~~", "```"] {
@@ -4287,14 +4893,16 @@ fn semantic_reflow_distinguishes_verbatim_tabs_from_prose_in_containers() {
                 let input = format!("{code}    One. Two.\n");
                 let expected = format!("{code}    One.\n    Two.\n");
                 let protected = format!("{code}    One. Two.\t\n    next.\n");
-                verify_inline_reflow(flavor, &[(&input, &expected), (&protected, &protected)]);
+                cases.inline_reflow(flavor, &[(&input, &expected), (&protected, &protected)]);
             }
         }
     }
+    cases.run();
 }
 
 #[test]
 fn semantic_reflow_uses_footnote_paragraphs_beside_indented_code() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto", "mkdocs"] {
         let intro = "Text[^x]\n\n[^x]: Intro.\n\n";
         let code = format!("{intro}        code\t\n    One. Two.\n");
@@ -4302,32 +4910,36 @@ fn semantic_reflow_uses_footnote_paragraphs_beside_indented_code() {
         let prose = format!("{intro}    code\t\n    One. Two.\n");
         let mixed = format!("{intro}        code\t\n    One. Two.\t\n    next.\n\n    Three. Four.\n");
         let formatted = mixed.replace("Three. Four.", "Three.\n    Four.");
-        verify_inline_reflow(flavor, &[(&code, &expected), (&prose, &prose), (&mixed, &formatted)]);
+        cases.inline_reflow(flavor, &[(&code, &expected), (&prose, &prose), (&mixed, &formatted)]);
     }
+    cases.run();
 }
 
 #[test]
 fn semantic_reflow_keeps_prose_inside_footnotes_starting_with_a_fence() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto", "mkdocs"] {
         for fence in ["~~~", "```"] {
             for (info, suffix) in [("", "\t"), ("rust", "")] {
                 let input =
                     format!("Text[^x]\n\n[^x]: {fence}{info}\n    code{suffix}\n    {fence}\n\n    Three. Four.\n");
                 let expected = input.replace("Three. Four.", "Three.\n    Four.");
-                verify_inline_reflow(flavor, &[(&input, &expected)]);
+                cases.inline_reflow(flavor, &[(&input, &expected)]);
             }
         }
     }
+    cases.run();
 }
 
 #[test]
 fn semantic_reflow_preserves_structure_after_a_footnote_fence() {
+    let mut cases = ReflowCases::default();
     let code = "Text[^x]\n\n[^x]: ~~~rust\n\t\tcode\n    ~~~\n\n";
     for flavor in ["pandoc", "quarto", "mkdocs"] {
         let input = format!("{code}    Three. Four.\n");
         let expected = format!("{code}    Three.\n    Four.\n");
         let heading = format!("{code}    More. Text.\n    ====\n");
-        verify_inline_reflow(flavor, &[(&input, &expected), (&heading, &heading)]);
+        cases.inline_reflow(flavor, &[(&input, &expected), (&heading, &heading)]);
     }
     for flavor in ["pandoc", "quarto"] {
         let div = format!("{code}    ::: warning\n    danger\n    :::\n");
@@ -4336,7 +4948,7 @@ fn semantic_reflow_preserves_structure_after_a_footnote_fence() {
         let list = format!("{code}    - Item\n\n      Details.\n");
         let heading = format!("{code}    Some prose.\n\n    # Header\n");
         let literal = "Text[^x]\n\n[^x]: ~~~\n\tcode\n\t~~~\n";
-        verify_inline_reflow(
+        cases.inline_reflow(
             flavor,
             &[
                 (&div, &div),
@@ -4347,25 +4959,29 @@ fn semantic_reflow_preserves_structure_after_a_footnote_fence() {
             ],
         );
     }
+    cases.run();
 }
 
 #[test]
 fn semantic_reflow_protects_only_tabbed_prose_in_a_list_admonition() {
+    let mut cases = ReflowCases::default();
     let header = "- Intro. Hi.\n\n    !!! note\n";
     for gap in ["", "\n"] {
         for body in ["One. Two. See\t\n        next.", "~~~\n        code\t\n        ~~~"] {
             let input = format!("{header}{gap}        {body}\n\n        Three. Four.\n");
             let expected =
                 format!("- Intro.\n    Hi.\n\n    !!! note\n\n        {body}\n\n        Three.\n        Four.\n");
-            verify_inline_reflow("mkdocs", &[(&input, &expected)]);
+            cases.inline_reflow("mkdocs", &[(&input, &expected)]);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn semantic_reflow_keeps_independent_paragraphs_with_cjk_join() {
+    let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto", "mkdocs"] {
-        verify_reflow_with(
+        cases.reflow_with(
             flavor,
             &[(
                 "- 中文\t\t\n    测试。\n\n    One. Two. Three.\n",
@@ -4374,6 +4990,7 @@ fn semantic_reflow_keeps_independent_paragraphs_with_cjk_join() {
             &["MD013.cjk-soft-break=\"join\""],
         );
     }
+    cases.run();
 }
 
 /// A leading reference ends the note, so Pandoc reads the indented blocks
@@ -4381,34 +4998,28 @@ fn semantic_reflow_keeps_independent_paragraphs_with_cjk_join() {
 /// in the note, where they still wrap.
 #[test]
 fn reflow_keeps_code_below_a_pandoc_note_that_a_reference_ended() {
+    let mut cases = ReflowCases::default();
     let code = "iota eta iota gamma nu gamma alpha beta beta epsilon";
     for flavor in ["pandoc", "quarto"] {
         for mode in ["default", "normalize", "semantic-line-breaks"] {
             let options = [&format!("MD013.reflow-mode=\"{mode}\""), "MD013.line-length=30"];
-            for input in [
+            let config = format!("[global]\nflavor = \"{flavor}\"\n\n[MD013]\nreflow = true\n");
+            let examples = [
                 format!("[^1]: alpha gamma\n[^2] eta xi\n\n    {code}\n\n    {code}\n"),
                 format!("> [^1]: alpha gamma\n> [^2] eta xi\n>\n>     {code}\n"),
                 format!("- a\n\n  [^1]: alpha gamma\n  [^2] eta xi\n\n      {code}\n"),
                 format!("[^1]: alpha gamma\n [^2] eta xi\n[^3]: nu iota\n\n    {code}\n"),
-            ] {
-                let dir = tempfile::tempdir().unwrap();
-                let path = dir.path().join("doc.md");
-                fs::write(
-                    dir.path().join(".rumdl.toml"),
-                    format!("[global]\nflavor = \"{flavor}\"\n\n[MD013]\nreflow = true\n"),
-                )
-                .unwrap();
-                fs::write(&path, &input).unwrap();
-                run_with("fmt", dir.path(), &options);
-                assert_eq!(fs::read_to_string(&path).unwrap(), input, "{flavor} {mode}");
-            }
+            ]
+            .map(|input| (input.clone(), input));
+            run_examples(&config, &options.map(str::to_owned), &examples, ["fmt"]);
             for first in ["[^2] eta xi nu", "alpha [^2] eta"] {
                 let input = format!("[^1]: {first}\n\n    iota eta iota gamma nu gamma alpha beta beta\n");
                 let output = format!("[^1]: {first}\n\n    iota eta iota gamma nu\n    gamma alpha beta beta\n");
-                verify_reflow_with(flavor, &[(&input, &output)], &options);
+                cases.reflow_with(flavor, &[(&input, &output)], &options);
             }
         }
     }
+    cases.run();
 }
 
 /// A list can start on the note's marker line or, outside Pandoc, right below
@@ -4418,19 +5029,12 @@ fn reflow_keeps_item_paragraphs_in_a_note_whose_list_has_no_blank_line_above() {
     let text = "eta omicron iota kappa iota omicron beta kappa";
     for flavor in ["standard", "gfm", "pandoc", "quarto"] {
         for mode in ["default", "normalize"] {
-            let options = [&format!("MD013.reflow-mode=\"{mode}\""), "MD013.line-length=30"];
-            let run = |input: &str| {
-                let dir = tempfile::tempdir().unwrap();
-                let path = dir.path().join("doc.md");
-                fs::write(
-                    dir.path().join(".rumdl.toml"),
-                    format!("[global]\nflavor = \"{flavor}\"\n\n[MD013]\nreflow = true\n"),
-                )
-                .unwrap();
-                fs::write(&path, input).unwrap();
-                run_with("fmt", dir.path(), &options);
-                fs::read_to_string(&path).unwrap()
-            };
+            let options = [
+                format!("MD013.reflow-mode=\"{mode}\""),
+                "MD013.line-length=30".to_owned(),
+            ];
+            let config = format!("[global]\nflavor = \"{flavor}\"\n\n[MD013]\nreflow = true\n");
+            let mut examples = Vec::new();
             for input in [
                 format!("[^1]: - alpha gamma\n    - beta\n\n      {text}\n"),
                 format!("[^1]: 10. alpha gamma\n    - beta\n\n      {text}\n"),
@@ -4440,24 +5044,28 @@ fn reflow_keeps_item_paragraphs_in_a_note_whose_list_has_no_blank_line_above() {
                 format!("[^1]: - alpha gamma\n\n       - theta\n\n       {text}\n"),
                 format!("[^1]: alpha\n\n    - gamma\n\n      - theta\n\n      {text}\n"),
             ] {
-                assert_eq!(run(&input), input, "{flavor} {mode}");
+                examples.push((input.clone(), input));
             }
+            // In Pandoc and Quarto a list cannot start immediately below the note text.
             let below_text = format!("[^1]: alpha\n    - beta\n\n      {text}\n");
-            let pandoc = matches!(flavor, "pandoc" | "quarto");
-            assert_eq!(run(&below_text) != below_text, pandoc, "{flavor} {mode}");
+            let expected = if matches!(flavor, "pandoc" | "quarto") {
+                "[^1]: alpha\n    - beta\n\n    eta omicron iota kappa\n    iota omicron beta kappa\n".to_owned()
+            } else {
+                below_text.clone()
+            };
+            examples.push((below_text, expected));
             // An item on the marker line owns text from its own column on, so
             // this paragraph belongs to the note and wraps.
-            assert_eq!(
-                run(&format!("[^1]: - alpha\n\n      {text}\n")),
-                "[^1]: - alpha\n\n    eta omicron iota kappa\n    iota omicron beta kappa\n",
-                "{flavor} {mode}"
-            );
+            examples.push((
+                format!("[^1]: - alpha\n\n      {text}\n"),
+                "[^1]: - alpha\n\n    eta omicron iota kappa\n    iota omicron beta kappa\n".to_owned(),
+            ));
             // The first item still wraps, whatever follows it.
-            assert_eq!(
-                run("[^1]: - alpha gamma beta omicron iota\n    - beta\n\n      eta `a\n      b` nu\n"),
-                "[^1]: - alpha gamma beta\n    omicron iota\n    - beta\n\n      eta `a\n      b` nu\n",
-                "{flavor} {mode}"
-            );
+            examples.push((
+                "[^1]: - alpha gamma beta omicron iota\n    - beta\n\n      eta `a\n      b` nu\n".to_owned(),
+                "[^1]: - alpha gamma beta\n    omicron iota\n    - beta\n\n      eta `a\n      b` nu\n".to_owned(),
+            ));
+            run_examples(&config, &options, &examples, ["fmt"]);
         }
     }
 }
@@ -4539,10 +5147,12 @@ fn reflow_keeps_text_in_a_list_item_note_below_a_note_with_a_bullet() {
 /// a line, and joining must not remove one.
 #[test]
 fn reflow_keeps_pandoc_note_text_on_its_side_of_a_leading_reference() {
+    let mut cases = ReflowCases::default();
     let tail = "\nText[^1] more[^n].\n\n[^n]: Other.\n";
     for flavor in ["pandoc", "quarto"] {
         for mode in ["default", "normalize", "semantic-line-breaks"] {
             let mode = format!("MD013.reflow-mode=\"{mode}\"");
+            let mut examples = Vec::new();
             for body in [
                 "[^1]: omega phi lambda\n delta omicron kappa [^n] and more words follow here.\n",
                 "[^1]: omega phi lambda\ndelta omicron kappa [^n] and more words follow here.\n",
@@ -4556,29 +5166,37 @@ fn reflow_keeps_pandoc_note_text_on_its_side_of_a_leading_reference() {
             ] {
                 for ending in ["\n", "\r\n"] {
                     let input = format!("{body}{tail}").replace('\n', ending);
-                    let dir = tempfile::tempdir().unwrap();
-                    let path = dir.path().join("doc.md");
-                    fs::write(
-                        dir.path().join(".rumdl.toml"),
-                        format!("[global]\nflavor = \"{flavor}\"\n\n[MD013]\nreflow = true\nline-length = 24\n"),
-                    )
-                    .unwrap();
-                    fs::write(&path, &input).unwrap();
-                    run_with("fmt", dir.path(), &[&mode]);
-                    let output = fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
-                    let text = output.split("\nText[^1]").next().unwrap();
-                    let exposed = |text: &str| {
-                        text.lines()
-                            .find_map(|line| line.trim_start_matches(['>', ' ']).strip_prefix("[^n]"))
-                            .is_some()
-                    };
-                    assert_eq!(exposed(text), exposed(body), "{flavor} {mode}: {input:?}\n{output}");
+                    examples.push((body, input));
                 }
+            }
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(
+                dir.path().join(".rumdl.toml"),
+                format!("[global]\nflavor = \"{flavor}\"\n\n[MD013]\nreflow = true\nline-length = 24\n"),
+            )
+            .unwrap();
+            let files = write_inputs(dir.path(), examples.iter().map(|(_, input)| input));
+            let fmt = configured_command("fmt", dir.path(), &[&mode])
+                .args(&files)
+                .output()
+                .unwrap();
+            assert!(fmt.status.success(), "{flavor} {mode}: {fmt:?}");
+            for (i, (body, input)) in examples.iter().enumerate() {
+                let output = fs::read_to_string(dir.path().join(&files[i]))
+                    .unwrap()
+                    .replace("\r\n", "\n");
+                let text = output.split("\nText[^1]").next().unwrap();
+                let exposed = |text: &str| {
+                    text.lines()
+                        .find_map(|line| line.trim_start_matches(['>', ' ']).strip_prefix("[^n]"))
+                        .is_some()
+                };
+                assert_eq!(exposed(text), exposed(body), "{flavor} {mode}: {input:?}\n{output}");
             }
         }
         // Text indented four columns stays in the note wherever it wraps, and
         // a lazy line still wraps when its reference stays inside a line.
-        verify_reflow_with(
+        cases.reflow_with(
             flavor,
             &[
                 (
@@ -4601,4 +5219,5 @@ fn reflow_keeps_pandoc_note_text_on_its_side_of_a_leading_reference() {
             &["MD013.reflow-mode=\"normalize\"", "MD013.line-length=24"],
         );
     }
+    cases.run();
 }

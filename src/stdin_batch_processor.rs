@@ -338,6 +338,7 @@ pub fn process_stdin_batch(ctx: &CheckRunContext<'_>, output_format: OutputForma
         let inline_warnings = rumdl_lib::inline_config::validate_inline_configuration(
             rumdl_lib::utils::bom::strip_bom(&document.content),
             flavor,
+            &group.config,
             &active_rules,
             &ignored_for_file,
         );
@@ -566,6 +567,11 @@ pub fn process_stdin_batch(ctx: &CheckRunContext<'_>, output_format: OutputForma
         let group = &resolved.groups[document.group_index];
         let rules =
             rumdl_lib::rules::filter_rules_for_file(&group.rule_sets.document, &group.config, &document.config_path);
+        workspace_index.resolve_quarto_fragments(
+            &document.normalized_path,
+            &document.file_index,
+            &mut document.warnings,
+        );
         match rumdl_lib::run_cross_file_checks(
             &document.normalized_path,
             &document.file_index,
