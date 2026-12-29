@@ -30,9 +30,10 @@ static MYST_CONTENTS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?::{3,}|`{3,}|~{3,})[ \t]*\{contents\}").unwrap());
 
 /// The TOC formats of other tools, each the whole text of a line, with the name of the format
-static OTHER_TOC_FORMATS: LazyLock<[(&str, Regex); 4]> = LazyLock::new(|| {
+static OTHER_TOC_FORMATS: LazyLock<[(&str, Regex); 5]> = LazyLock::new(|| {
     [
-        ("[TOC]", r"^\[TOC\]$"),
+        ("[TOC]", r"(?i)^\[TOC\]$"),
+        ("[[toc]]", r"(?i)^\[\[toc\]\]$"),
         ("[[_TOC_]]", r"^\[\[_TOC_\]\]$"),
         ("{:toc}", r"^\{:(?:[^}]*\s)?toc(?:\s[^}]*)?\}$"),
         ("doctoc", r"^<!--\s*START doctoc\b.*-->$"),
@@ -4103,6 +4104,9 @@ Content.
             let doctoc = "<!-- START doctoc generated TOC please keep comment here to allow auto update -->";
             for (flavor, name, toc) in [
                 (MarkdownFlavor::Standard, "[TOC]", "[TOC]"),
+                (MarkdownFlavor::Standard, "[TOC]", "[toc]"),
+                (MarkdownFlavor::Standard, "[[toc]]", "[[toc]]"),
+                (MarkdownFlavor::Standard, "[[toc]]", "[[TOC]]"),
                 (MarkdownFlavor::Standard, "[[_TOC_]]", "[[_TOC_]]"),
                 (MarkdownFlavor::Kramdown, "{:toc}", "{:toc}"),
                 (MarkdownFlavor::Kramdown, "{:toc}", "{:toc .wide}"),
